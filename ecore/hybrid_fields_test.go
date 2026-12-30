@@ -43,7 +43,7 @@ func newTestLevel[B any](n int, offsetOfV uintptr) *Level {
 
 func TestFieldsHeader_Sizes(t *testing.T) {
 	assert.Equal(t, uintptr(8), unsafe.Sizeof(FieldsHeader{}))
-	assert.Equal(t, uintptr(16), unsafe.Sizeof(WideFieldsHeader{}))
+	assert.Equal(t, uintptr(24), unsafe.Sizeof(WideFieldsHeader{}))
 	assert.False(t, NewLevel[compactTestFields](hybridTestClass, 0).wide)
 	assert.True(t, NewLevel[wideTestFields](hybridTestClass, 0).wide)
 }
@@ -75,7 +75,7 @@ func testHeaderBits(t *testing.T, l *Level, last uint64) {
 	assert.Equal(t, 1|last, l.published(b), "the published bits only")
 
 	other := l.newBlock()
-	l.init(other, 1|last)
+	l.init(other, 1|last, 1|last)
 	assert.Equal(t, 1|last, l.published(other))
 	assert.True(t, other.has(last))
 	assert.False(t, l.claim(other, last), "init claims")
