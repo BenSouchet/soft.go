@@ -122,16 +122,17 @@ func NewEStoreList(owner EObject, feature EStructuralFeature, store EStore) *ESt
 }
 
 func (list *EStoreList) Initialize(owner EObject, feature EStructuralFeature, store EStore) {
-	state := &eStoreListState{store: store}
+	state := emptyListState
 	if store != nil {
 		// one store <=> no data
-		state.size = int32(store.Size(owner, feature))
-	} else {
-		// no store <=> we need data
-		state.data = []any{}
+		state = &eStoreListState{store: store, size: int32(store.Size(owner, feature))}
 	}
 	list.initialize(owner, feature, state)
 }
+
+// emptyListState is the state of the lists without store until their first change, shared by all of
+// them as a state is never changed: without store, a list needs data.
+var emptyListState = &eStoreListState{data: []any{}}
 
 // InitializeShared initializes the list as Initialize does with the store of shared, without
 // cache, the list sharing the state shared with the other lists of the store until its first
