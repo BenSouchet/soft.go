@@ -114,12 +114,17 @@ func (l *notifierAdapterList) DidAdd(index int, elem any) {
 }
 
 func (l *notifierAdapterList) DidRemove(index int, elem any) {
-	notifier := l.notifier.interfaces.(ENotifier)
-	adapter := elem.(EAdapter)
-	if notifier.EDeliver() {
-		adapter.NotifyChanged(newNotifierNotification(l.notifier, REMOVING_ADAPTER, elem, nil, index))
+	didRemoveAdapter(l.notifier, index, elem.(EAdapter))
+}
+
+// didRemoveAdapter tells adapter, which was at index in the adapters of notifier, it is removed,
+// then unsets its target.
+func didRemoveAdapter(notifier *AbstractENotifier, index int, adapter EAdapter) {
+	target := notifier.interfaces.(ENotifier)
+	if target.EDeliver() {
+		adapter.NotifyChanged(newNotifierNotification(notifier, REMOVING_ADAPTER, adapter, nil, index))
 	}
-	adapter.UnSetTarget(notifier)
+	adapter.UnSetTarget(target)
 }
 
 // DidSet removes the replaced adapter from the notifier and adds the new one: the replaced one kept

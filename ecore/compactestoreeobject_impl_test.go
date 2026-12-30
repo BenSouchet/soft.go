@@ -269,7 +269,7 @@ func TestCompactEStoreEObject_HeaderReadWhileChanged(t *testing.T) {
 	assert.True(t, o.EIsProxy())
 	assert.False(t, o.EDeliver())
 	assert.True(t, o.EBasicHasAdapters())
-	assert.Same(t, o.EAdapters(), o.EBasicAdapters())
+	assert.Equal(t, o.EAdapters(), o.EBasicAdapters())
 }
 
 // as EMF, an empty adapter list, created by a mere read, is no adapter: no notification is

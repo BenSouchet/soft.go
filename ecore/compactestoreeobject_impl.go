@@ -43,7 +43,9 @@ type CompactEStoreEObjectImpl struct {
 	// readers do not take a lock. An object without store keeps it unknown until its container
 	// is set, so that a later store is asked, and not given a nil container.
 	container atomic.Pointer[compactContainer]
-	// header is the resource, the adapters, the proxy URI and the deliver flag of the object, nil
+	// adapters are the adapters of the object, nil for none (compactAdapterList).
+	adapters atomic.Pointer[compactAdapters]
+	// header is the resource, the proxy URI and the deliver flag of the object, nil
 	// for none and deliver. It is never changed, but replaced with a compare-and-swap: they are
 	// read without lock, at each notification, and packed fields, two words written one after the
 	// other as those of CompactEObjectImpl, cannot be (audit E01).
@@ -53,7 +55,6 @@ type CompactEStoreEObjectImpl struct {
 // compactHeader is a header of a CompactEStoreEObjectImpl. It is never changed.
 type compactHeader struct {
 	resource  EResource
-	adapters  EList
 	proxyURI  *URI
 	noDeliver bool
 }
@@ -290,35 +291,22 @@ func (o *CompactEStoreEObjectImpl) ESetDeliver(deliver bool) {
 	o.updateHeader(func(h *compactHeader) { h.noDeliver = !deliver })
 }
 
-// EAdapters returns the adapters of the object, created by the first call: a list created
-// concurrently by another call wins.
+// EAdapters returns the adapters of the object, which holds them: a mere read creates nothing.
 func (o *CompactEStoreEObjectImpl) EAdapters() EList {
-	if h := o.header.Load(); h != nil && h.adapters != nil {
-		return h.adapters
-	}
-	adapters := newNotifierAdapterList(&o.AbstractENotifier)
-	var result EList
-	o.updateHeader(func(h *compactHeader) {
-		if h.adapters == nil {
-			h.adapters = adapters
-		}
-		result = h.adapters
-	})
-	return result
+	return compactAdapterList{o}
 }
 
-// EBasicHasAdapters is true when the object has at least one adapter: the empty list created by a
-// mere read is no adapter (audit A10).
+// EBasicHasAdapters is true when the object has at least one adapter (audit A10).
 func (o *CompactEStoreEObjectImpl) EBasicHasAdapters() bool {
-	h := o.header.Load()
-	return h != nil && h.adapters != nil && !h.adapters.Empty()
+	a := o.adapters.Load()
+	return a != nil && (a.list == nil || !a.list.Empty())
 }
 
 func (o *CompactEStoreEObjectImpl) EBasicAdapters() EList {
-	if h := o.header.Load(); h != nil {
-		return h.adapters
+	if o.adapters.Load() == nil {
+		return nil
 	}
-	return nil
+	return compactAdapterList{o}
 }
 
 func (o *CompactEStoreEObjectImpl) EIsProxy() bool {
