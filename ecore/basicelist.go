@@ -58,104 +58,39 @@ func NewUniqueBasicEList(data []any) *BasicEList {
 	return a
 }
 
-func (list *BasicEList) asEListCallbacks() listCallBacks {
-	return list.interfaces.(listCallBacks)
+func (list *BasicEList) elements() listElements {
+	return listElements{&list.data, list.interfaces.(listCallBacks)}
 }
 
 // Add a new element to the array
 func (list *BasicEList) DoAdd(e any) {
-	size := len(list.data)
-	list.data = append(list.data, e)
-	// events
-	listCallbacks := list.asEListCallbacks()
-	listCallbacks.DidAdd(size, e)
-	listCallbacks.DidChange()
+	list.elements().add(e)
 }
 
 func (list *BasicEList) DoAddAll(collection Collection) bool {
-	data := collection.ToArray()
-	size := len(list.data)
-	list.data = append(list.data, data...)
-	// events
-	listCallbacks := list.asEListCallbacks()
-	for i, element := range data {
-		listCallbacks.DidAdd(size+i, element)
-	}
-	listCallbacks.DidChange()
-	return len(data) != 0
+	return list.elements().addAll(collection)
 }
 
 func (list *BasicEList) DoInsert(index int, e any) {
-	list.data = append(list.data, nil)
-	copy(list.data[index+1:], list.data[index:])
-	list.data[index] = e
-	// events
-	listCallbacks := list.asEListCallbacks()
-	listCallbacks.DidAdd(index, e)
-	listCallbacks.DidChange()
+	list.elements().insert(index, e)
 }
 
 // DoInsertAll inserts the elements of collection at index. The array of collection is only read:
 // appending to it wrote the tail of the list into its spare capacity (audit B10).
 func (list *BasicEList) DoInsertAll(index int, collection Collection) bool {
-	data := collection.ToArray()
-	list.data = slices.Insert(list.data, index, data...)
-	// events: data may share the array the insertion shifted (the list itself or a view of it),
-	// the inserted elements are read from the list
-	listCallbacks := list.asEListCallbacks()
-	for i, element := range list.data[index : index+len(data)] {
-		listCallbacks.DidAdd(i+index, element)
-	}
-	listCallbacks.DidChange()
-	return len(data) != 0
+	return list.elements().insertAll(index, collection)
 }
 
 func (list *BasicEList) DoMove(oldIndex, newIndex int) any {
-	object := list.data[oldIndex]
-	if oldIndex != newIndex {
-		if newIndex < oldIndex {
-			copy(list.data[newIndex+1:], list.data[newIndex:oldIndex])
-		} else {
-			copy(list.data[oldIndex:], list.data[oldIndex+1:newIndex+1])
-		}
-		list.data[newIndex] = object
-
-		// events
-		listCallbacks := list.asEListCallbacks()
-		listCallbacks.DidMove(newIndex, object, oldIndex)
-		listCallbacks.DidChange()
-	}
-	return object
+	return list.elements().move(oldIndex, newIndex)
 }
 
 func (list *BasicEList) DoRemove(index int) any {
-	// retrieve removed object
-	object := list.data[index]
-
-	// remove index
-	copy(list.data[index:], list.data[index+1:])
-	list.data[len(list.data)-1] = nil
-	list.data = list.data[:len(list.data)-1]
-
-	// events
-	listCallbacks := list.asEListCallbacks()
-	listCallbacks.DidRemove(index, object)
-	listCallbacks.DidChange()
-	return object
+	return list.elements().remove(index)
 }
 
 func (list *BasicEList) DoRemoveRange(fromIndex int, toIndex int) []any {
-	// backup old objects
-	objects := append([]any{}, list.data[fromIndex:toIndex]...)
-	// remove range, clearing the freed tail: the removed objects are no longer reachable
-	list.data = slices.Delete(list.data, fromIndex, toIndex)
-	// events
-	listCallbacks := list.asEListCallbacks()
-	for i := toIndex - 1; i >= fromIndex; i-- {
-		listCallbacks.DidRemove(i, objects[i-fromIndex])
-	}
-	listCallbacks.DidChange()
-	return objects
+	return list.elements().removeRange(fromIndex, toIndex)
 }
 
 func (list *BasicEList) DoGet(index int) any {
@@ -163,24 +98,11 @@ func (list *BasicEList) DoGet(index int) any {
 }
 
 func (list *BasicEList) DoSet(index int, elem any) any {
-	old := list.data[index]
-	list.data[index] = elem
-	// events
-	listCallbacks := list.asEListCallbacks()
-	listCallbacks.DidSet(index, elem, old)
-	listCallbacks.DidChange()
-	return old
+	return list.elements().set(index, elem)
 }
 
 func (list *BasicEList) DoClear() []any {
-	oldData := list.data
-	list.data = make([]any, 0)
-
-	// events
-	listCallbacks := list.asEListCallbacks()
-	listCallbacks.DidClear(oldData)
-	listCallbacks.DidChange()
-	return oldData
+	return list.elements().clear()
 }
 
 // Size count the number of element in the array
@@ -214,4 +136,115 @@ func (list *BasicEList) DidMove(newIndex int, movedObject any, oldIndex int) {
 
 func (list *BasicEList) DidChange() {
 
+}
+
+// listElements is the elements of a list held in a slice, and the callbacks its changes call.
+type listElements struct {
+	data      *[]any
+	callbacks listCallBacks
+}
+
+func (l listElements) add(e any) {
+	size := len(*l.data)
+	*l.data = append(*l.data, e)
+	// events
+	l.callbacks.DidAdd(size, e)
+	l.callbacks.DidChange()
+}
+
+func (l listElements) addAll(collection Collection) bool {
+	data := collection.ToArray()
+	size := len(*l.data)
+	*l.data = append(*l.data, data...)
+	// events
+	for i, element := range data {
+		l.callbacks.DidAdd(size+i, element)
+	}
+	l.callbacks.DidChange()
+	return len(data) != 0
+}
+
+func (l listElements) insert(index int, e any) {
+	*l.data = append(*l.data, nil)
+	copy((*l.data)[index+1:], (*l.data)[index:])
+	(*l.data)[index] = e
+	// events
+	l.callbacks.DidAdd(index, e)
+	l.callbacks.DidChange()
+}
+
+func (l listElements) insertAll(index int, collection Collection) bool {
+	data := collection.ToArray()
+	*l.data = slices.Insert(*l.data, index, data...)
+	// events: data may share the array the insertion shifted (the list itself or a view of it),
+	// the inserted elements are read from the list
+	for i, element := range (*l.data)[index : index+len(data)] {
+		l.callbacks.DidAdd(i+index, element)
+	}
+	l.callbacks.DidChange()
+	return len(data) != 0
+}
+
+func (l listElements) move(oldIndex, newIndex int) any {
+	object := (*l.data)[oldIndex]
+	if oldIndex != newIndex {
+		if newIndex < oldIndex {
+			copy((*l.data)[newIndex+1:], (*l.data)[newIndex:oldIndex])
+		} else {
+			copy((*l.data)[oldIndex:], (*l.data)[oldIndex+1:newIndex+1])
+		}
+		(*l.data)[newIndex] = object
+
+		// events
+		l.callbacks.DidMove(newIndex, object, oldIndex)
+		l.callbacks.DidChange()
+	}
+	return object
+}
+
+func (l listElements) remove(index int) any {
+	// retrieve removed object
+	object := (*l.data)[index]
+
+	// remove index
+	copy((*l.data)[index:], (*l.data)[index+1:])
+	(*l.data)[len(*l.data)-1] = nil
+	*l.data = (*l.data)[:len(*l.data)-1]
+
+	// events
+	l.callbacks.DidRemove(index, object)
+	l.callbacks.DidChange()
+	return object
+}
+
+func (l listElements) removeRange(fromIndex int, toIndex int) []any {
+	// backup old objects
+	objects := append([]any{}, (*l.data)[fromIndex:toIndex]...)
+	// remove range, clearing the freed tail: the removed objects are no longer reachable
+	*l.data = slices.Delete(*l.data, fromIndex, toIndex)
+	// events
+	for i := toIndex - 1; i >= fromIndex; i-- {
+		l.callbacks.DidRemove(i, objects[i-fromIndex])
+	}
+	l.callbacks.DidChange()
+	return objects
+}
+
+func (l listElements) set(index int, elem any) any {
+	old := (*l.data)[index]
+	(*l.data)[index] = elem
+	// events
+	l.callbacks.DidSet(index, elem, old)
+	l.callbacks.DidChange()
+	return old
+}
+
+func (l listElements) clear() []any {
+	oldData := *l.data
+	*l.data = make([]any, 0)
+
+	// events
+	l.callbacks.DidClear(oldData)
+	l.callbacks.DidChange()
+	return oldData
 }

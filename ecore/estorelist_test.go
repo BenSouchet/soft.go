@@ -1319,7 +1319,7 @@ func TestEStoreList_Sizes(t *testing.T) {
 	if unsafe.Sizeof(uintptr(0)) != 8 {
 		t.Skip("64-bit platforms only")
 	}
-	assert.Equal(t, uintptr(112), unsafe.Sizeof(EStoreList{}))
+	assert.Equal(t, uintptr(80), unsafe.Sizeof(EStoreList{}))
 	assert.Equal(t, uintptr(48), unsafe.Sizeof(eStoreListState{}))
 }
 

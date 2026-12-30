@@ -220,7 +220,7 @@ func (list *basicEObjectList) resolveToCompare(value any) any {
 }
 
 func (list *basicEObjectList) DoGet(index int) any {
-	return list.resolve(index, list.BasicEList.DoGet(index))
+	return list.resolve(index, list.data[index])
 }
 
 func (list *basicEObjectList) ToArray() []any {
@@ -245,7 +245,7 @@ func (list *basicEObjectList) resolve(index int, object any) any {
 
 // setResolved replaces the proxy object at index by its resolution resolved, and notifies it
 func (list *basicEObjectList) setResolved(index int, object any, resolved any) {
-	list.BasicEList.DoSet(index, resolved)
+	list.elements().set(index, resolved)
 	var notifications ENotificationChain
 	if list.containment {
 		notifications = list.interfaces.(internalENotifyingList).InverseRemove(object, notifications)
@@ -341,7 +341,7 @@ func (list *unResolvedBasicEObjectList) IndexOf(elem any) int {
 func (list *unResolvedBasicEObjectList) RemoveWithNotification(object any, notifications ENotificationChain) ENotificationChain {
 	index := list.IndexOf(object)
 	if index != -1 {
-		oldObject := list.delegate.BasicEList.DoRemove(index)
+		oldObject := list.delegate.elements().remove(index)
 		return list.delegate.createAndAddNotification(notifications, REMOVE, oldObject, nil, index)
 	}
 	return notifications

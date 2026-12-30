@@ -23,7 +23,7 @@ import (
 // past the length of the published cache, which the readers of an older state don't read: adding
 // is amortized O(1). The other changes of the cache copy it.
 type EStoreList struct {
-	BasicENotifyingList
+	AbstractENotifyingList
 	state   atomic.Pointer[eStoreListState]
 	mutex   sync.Mutex
 	owner   EObject
