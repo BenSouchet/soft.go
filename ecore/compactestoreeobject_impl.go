@@ -23,12 +23,10 @@ type internalCompactEStoreEObjectImpl interface {
 
 // CompactEStoreEObjectImpl is an abstract compact reflective EObject implementation.
 // It defines no store fields; concrete structs must implement GetEStore() EStore.
-// It keeps its class, a container and a header published atomically, and a dynamic compact strong
-// cache. It does not use the packed fields of CompactEObjectImpl, which cannot be read without
+// It keeps a container and a header published atomically, and a dynamic compact strong cache. It does not use the packed fields of CompactEObjectImpl, which cannot be read without
 // lock: it does not embed it, and is smaller.
 type CompactEStoreEObjectImpl struct {
 	AbstractEObject
-	class EClass
 	// cache holds the cached values. It is never changed, but replaced with a compare-and-swap:
 	// a value is read from it without lock, at each access to a feature, and a value read from
 	// the store is cached without lock. The object takes no lock: a concrete type that needs one
@@ -45,10 +43,11 @@ type CompactEStoreEObjectImpl struct {
 	container atomic.Pointer[compactContainer]
 	// adapters are the adapters of the object, nil for none (compactAdapterList).
 	adapters atomic.Pointer[compactAdapters]
-	// header is the resource, the proxy URI and the deliver flag of the object, nil
-	// for none and deliver. It is never changed, but replaced with a compare-and-swap: they are
-	// read without lock, at each notification, and packed fields, two words written one after the
-	// other as those of CompactEObjectImpl, cannot be (audit E01).
+	// header is the resource, the proxy URI, the deliver flag and the class set (SetEClass) of the
+	// object, nil for none and deliver: an object of a generated class has no class set. It is never
+	// changed, but replaced with a compare-and-swap: they are read without lock, at each
+	// notification, and packed fields, two words written one after the other as those of
+	// CompactEObjectImpl, cannot be (audit E01).
 	header atomic.Pointer[compactHeader]
 }
 
@@ -56,6 +55,7 @@ type CompactEStoreEObjectImpl struct {
 type compactHeader struct {
 	resource  EResource
 	proxyURI  *URI
+	class     EClass
 	noDeliver bool
 }
 
@@ -81,14 +81,14 @@ func (o *CompactEStoreEObjectImpl) getStore() EStore {
 }
 
 func (o *CompactEStoreEObjectImpl) EClass() EClass {
-	if o.class == nil {
-		return o.AsEObjectInternal().EStaticClass()
+	if h := o.header.Load(); h != nil && h.class != nil {
+		return h.class
 	}
-	return o.class
+	return o.AsEObjectInternal().EStaticClass()
 }
 
 func (o *CompactEStoreEObjectImpl) SetEClass(class EClass) {
-	o.class = class
+	o.updateHeader(func(h *compactHeader) { h.class = class })
 }
 
 func (o *CompactEStoreEObjectImpl) EStaticFeatureCount() int {
