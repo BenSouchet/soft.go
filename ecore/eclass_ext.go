@@ -50,6 +50,20 @@ type EClassExt struct {
 
 	subClassesMutex sync.Mutex
 	subClasses      []eClassSubClasses
+
+	// header is the header of the CompactEStoreEObjectImpl objects of the class with nothing but
+	// their class, nil until one asks for it.
+	header atomic.Pointer[compactHeader]
+}
+
+// compactHeader returns the header shared by the CompactEStoreEObjectImpl objects of the class with
+// nothing but their class: one is made for all of them, as a header is never changed.
+func (eClass *EClassExt) compactHeader(class EClass) *compactHeader {
+	if h := eClass.header.Load(); h != nil {
+		return h
+	}
+	eClass.header.CompareAndSwap(nil, &compactHeader{class: class})
+	return eClass.header.Load()
 }
 
 // eClassFeatures is the list of all the features of a class and the same features as a slice: the

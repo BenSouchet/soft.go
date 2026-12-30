@@ -17,6 +17,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
 )
 
 type testCompactEStoreEObject struct {
@@ -288,4 +289,58 @@ func TestCompactEStoreEObjectImpl_EBasicHasAdapters(t *testing.T) {
 	adapter.EXPECT().UnSetTarget(o).Once()
 	o.EAdapters().Remove(adapter)
 	assert.False(t, o.EBasicHasAdapters())
+}
+
+// The class of an object costs it nothing: the objects of a class share the header that holds it,
+// whether it was set or is the static one of the object, until they have something else to keep.
+func TestCompactEStoreEObject_ClassHeader(t *testing.T) {
+	m := newReadBenchModel()
+	uri := NewURI("test:///proxy")
+	for name, set := range map[string]bool{"set": true, "static": false} {
+		t.Run(name, func(t *testing.T) {
+			class := GetPackage().GetEObject()
+			o, other := newTestCompactEStoreEObject(nil), newTestCompactEStoreEObject(nil)
+			if set {
+				class = m.class
+				o.SetEClass(class)
+				other.SetEClass(class)
+			}
+			require.Same(t, class, o.EClass())
+			require.Same(t, class, other.EClass())
+			shared := o.header.Load()
+			assert.Same(t, shared, other.header.Load())
+
+			o.ESetProxyURI(uri)
+			o.ESetDeliver(false)
+			assert.Same(t, class, o.EClass())
+			assert.Equal(t, uri, o.EProxyURI())
+			assert.False(t, other.EIsProxy())
+			assert.True(t, other.EDeliver())
+
+			o.ESetProxyURI(nil)
+			o.ESetDeliver(true)
+			assert.Same(t, shared, o.header.Load())
+
+			o.SetEClass(m.super)
+			assert.Same(t, m.super, o.EClass())
+			assert.Same(t, class, other.EClass())
+			o.SetEClass(nil)
+			assert.Same(t, GetPackage().GetEObject(), o.EClass(), "its static class again")
+		})
+	}
+}
+
+func TestCompactEStoreEObject_ClassAllocations(t *testing.T) {
+	m := newReadBenchModel()
+	objects := make([]testCompactEStoreEObject, 200)
+	next := 0
+	assert.Zero(t, testing.AllocsPerRun(100, func() {
+		o := &objects[next]
+		next++
+		o.SetInterfaces(o)
+		if next%2 == 0 {
+			o.SetEClass(m.class)
+		}
+		_ = o.EClass()
+	}))
 }

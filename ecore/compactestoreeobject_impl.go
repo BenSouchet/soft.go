@@ -23,12 +23,19 @@ type internalCompactEStoreEObjectImpl interface {
 
 // CompactEStoreEObjectImpl is an abstract compact reflective EObject implementation.
 // It defines no store fields; concrete structs must implement GetEStore() EStore.
-// It keeps its class, a container and a header published atomically, and a dynamic compact strong
-// cache. It does not use the packed fields of CompactEObjectImpl, which cannot be read without
-// lock: it does not embed it, and is smaller.
+// It keeps its class in a header shared by the objects of the class, a container and its adapters
+// published atomically, and a dynamic compact strong cache. It does not use the packed fields of
+// CompactEObjectImpl, which cannot be read without lock: it does not embed it, and is smaller.
 type CompactEStoreEObjectImpl struct {
+	// header is the class, the resource, the proxy URI and the deliver flag of the object, nil until
+	// one of them is asked or set. It is never changed, but replaced with a compare-and-swap: they
+	// are read without lock, at each notification, and packed fields, two words written one after
+	// the other as those of CompactEObjectImpl, cannot be (audit E01). The objects with nothing but
+	// a class share the header their class keeps (classHeader).
+	//
+	// It is the first field: at another offset, EClass exceeds the inlining budget by 1.
+	header atomic.Pointer[compactHeader]
 	AbstractEObject
-	class EClass
 	// cache holds the cached values. It is never changed, but replaced with a compare-and-swap:
 	// a value is read from it without lock, at each access to a feature, and a value read from
 	// the store is cached without lock. The object takes no lock: a concrete type that needs one
@@ -45,15 +52,11 @@ type CompactEStoreEObjectImpl struct {
 	container atomic.Pointer[compactContainer]
 	// adapters are the adapters of the object, nil for none (compactAdapterList).
 	adapters atomic.Pointer[compactAdapters]
-	// header is the resource, the proxy URI and the deliver flag of the object, nil
-	// for none and deliver. It is never changed, but replaced with a compare-and-swap: they are
-	// read without lock, at each notification, and packed fields, two words written one after the
-	// other as those of CompactEObjectImpl, cannot be (audit E01).
-	header atomic.Pointer[compactHeader]
 }
 
 // compactHeader is a header of a CompactEStoreEObjectImpl. It is never changed.
 type compactHeader struct {
+	class     EClass // the class set (SetEClass), or the static class of the object
 	resource  EResource
 	proxyURI  *URI
 	noDeliver bool
@@ -69,7 +72,9 @@ var noContainer = &compactContainer{featureID: -1}
 
 func (o *CompactEStoreEObjectImpl) Initialize() {
 	// the container is not known yet (nil)
-	o.container.Store(nil)
+	if o.container.Load() != nil {
+		o.container.Store(nil)
+	}
 }
 
 func (o *CompactEStoreEObjectImpl) asInternal() internalCompactEStoreEObjectImpl {
@@ -80,15 +85,41 @@ func (o *CompactEStoreEObjectImpl) getStore() EStore {
 	return o.asInternal().GetEStore()
 }
 
+// EClass returns the class of the object. It is called by every reflective read and write: it is
+// inlined, the first call apart (keepStaticClass).
 func (o *CompactEStoreEObjectImpl) EClass() EClass {
-	if o.class == nil {
-		return o.AsEObjectInternal().EStaticClass()
+	if h := o.header.Load(); h != nil {
+		return h.class
 	}
-	return o.class
+	return o.keepStaticClass()
+}
+
+// keepStaticClass returns the static class of the object, which was given no class, and keeps it for
+// the next calls of EClass.
+func (o *CompactEStoreEObjectImpl) keepStaticClass() EClass {
+	class := o.AsEObjectInternal().EStaticClass()
+	// nothing is kept if the class has no header to share, nor if one was given to the object meanwhile
+	if h := classHeader(class); h != nil {
+		o.header.CompareAndSwap(nil, h)
+	}
+	return class
 }
 
 func (o *CompactEStoreEObjectImpl) SetEClass(class EClass) {
-	o.class = class
+	// a new object has no header: it takes the one of its class as it is
+	if h := classHeader(class); h != nil && o.header.CompareAndSwap(nil, h) {
+		return
+	}
+	o.updateHeader(func(h compactHeader) compactHeader { h.class = class; return h })
+}
+
+// classHeader returns the header shared by the objects of class with nothing but their class, nil if
+// class, which is not an EClassExt, keeps none.
+func classHeader(class EClass) *compactHeader {
+	if c, _ := class.(interface{ compactHeader(EClass) *compactHeader }); c != nil {
+		return c.compactHeader(class)
+	}
+	return nil
 }
 
 func (o *CompactEStoreEObjectImpl) EStaticFeatureCount() int {
@@ -264,19 +295,28 @@ func (o *CompactEStoreEObjectImpl) CreateMap(feature EStructuralFeature, store E
 	return NewEStoreMap(eClass, o.AsEObject(), feature, store)
 }
 
-// updateHeader replaces the header of the object by the one update returns from a copy of it.
-func (o *CompactEStoreEObjectImpl) updateHeader(update func(h *compactHeader)) {
+// updateHeader replaces the header of the object by the one update makes of it. An object left with
+// nothing but its class shares the header of the class.
+func (o *CompactEStoreEObjectImpl) updateHeader(update func(h compactHeader) compactHeader) {
 	for {
 		current := o.header.Load()
-		next := &compactHeader{}
+		var next compactHeader
 		if current != nil {
-			*next = *current
+			next = *current
 		}
-		update(next)
-		if *next == (compactHeader{}) {
-			next = nil
+		next = update(next)
+		if next.class == nil {
+			next.class = o.AsEObjectInternal().EStaticClass()
 		}
-		if o.header.CompareAndSwap(current, next) {
+		var header *compactHeader
+		if next == (compactHeader{class: next.class}) {
+			header = classHeader(next.class)
+		}
+		if header == nil {
+			header = new(compactHeader)
+			*header = next
+		}
+		if o.header.CompareAndSwap(current, header) {
 			return
 		}
 	}
@@ -288,7 +328,7 @@ func (o *CompactEStoreEObjectImpl) EDeliver() bool {
 }
 
 func (o *CompactEStoreEObjectImpl) ESetDeliver(deliver bool) {
-	o.updateHeader(func(h *compactHeader) { h.noDeliver = !deliver })
+	o.updateHeader(func(h compactHeader) compactHeader { h.noDeliver = !deliver; return h })
 }
 
 // EAdapters returns the adapters of the object, which holds them: a mere read creates nothing.
@@ -322,7 +362,7 @@ func (o *CompactEStoreEObjectImpl) EProxyURI() *URI {
 }
 
 func (o *CompactEStoreEObjectImpl) ESetProxyURI(uri *URI) {
-	o.updateHeader(func(h *compactHeader) { h.proxyURI = uri })
+	o.updateHeader(func(h compactHeader) compactHeader { h.proxyURI = uri; return h })
 }
 
 func (o *CompactEStoreEObjectImpl) EInternalResource() EResource {
@@ -333,7 +373,7 @@ func (o *CompactEStoreEObjectImpl) EInternalResource() EResource {
 }
 
 func (o *CompactEStoreEObjectImpl) ESetInternalResource(resource EResource) {
-	o.updateHeader(func(h *compactHeader) { h.resource = resource })
+	o.updateHeader(func(h compactHeader) compactHeader { h.resource = resource; return h })
 }
 
 // EContents returns a view of the contents, created at each call, as CompactEObjectImpl.
