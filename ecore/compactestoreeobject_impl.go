@@ -134,6 +134,22 @@ func (o *CompactEStoreEObjectImpl) cachedValue(featureID int) any {
 	return o.getCached(featureID)
 }
 
+// ECachedValue returns the value the object caches for the feature dynamicFeatureID, nil for none: it
+// neither reads the store nor creates a list.
+func (o *CompactEStoreEObjectImpl) ECachedValue(dynamicFeatureID int) any {
+	return o.cachedValue(dynamicFeatureID)
+}
+
+// ESetCachedValue caches value for the feature dynamicFeatureID, or drops the cached one if nil,
+// without writing the store: the write of a concrete type for an object that has none.
+func (o *CompactEStoreEObjectImpl) ESetCachedValue(dynamicFeatureID int, value any) {
+	if value == nil {
+		o.unsetCached(dynamicFeatureID)
+		return
+	}
+	o.setCached(dynamicFeatureID, value)
+}
+
 // the store is read without holding the object : the store may wait for another goroutine
 // that needs the object, as the store writer encoding it
 
@@ -193,12 +209,8 @@ func (o *CompactEStoreEObjectImpl) EDynamicSet(dynamicFeatureID int, value any) 
 		}
 	}
 
-	if value == nil {
-		// a value read before is not cached after the set (audit E04)
-		o.unsetCached(dynamicFeatureID)
-		return
-	}
-	o.setCached(dynamicFeatureID, value)
+	// nil: a value read before is not cached after the set (audit E04)
+	o.ESetCachedValue(dynamicFeatureID, value)
 }
 
 func (o *CompactEStoreEObjectImpl) EDynamicIsSet(dynamicFeatureID int) bool {
