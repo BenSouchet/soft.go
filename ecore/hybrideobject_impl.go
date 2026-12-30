@@ -73,6 +73,9 @@ func (o *HybridEObjectImpl) ELoadList(featureID int) EList {
 	return l
 }
 
+// EKeepsValues returns true: a store may be slow.
+func (o *HybridEObjectImpl) EKeepsValues() bool { return true }
+
 // ESetsUnchanged reports whether setting a feature to its current value changes nothing: the
 // object has a store and nothing is notified.
 func (o *HybridEObjectImpl) ESetsUnchanged() bool {

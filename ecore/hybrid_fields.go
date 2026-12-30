@@ -37,6 +37,9 @@ type HybridRoot interface {
 	ELoadList(featureID int) EList
 	// ESetField sets the plain feature featureID to value for its typed setter.
 	ESetField(featureID int, value any)
+	// EKeepsValues reports whether the typed fields keep the values their getters load: a root whose
+	// store serves them at once may read it each time instead. The lists are kept whatever it says.
+	EKeepsValues() bool
 	// ESetsUnchanged reports whether setting a feature to its current value changes nothing, so
 	// that the typed setter skips it.
 	ESetsUnchanged() bool
@@ -451,6 +454,10 @@ func isProxy(value any) bool {
 // become a proxy after it was published, as an object of an unloaded resource, or one a decoder
 // gives its proxy URI after setting it: its field is replaced by the object resolved.
 func (d *ValueField[T]) Load(o HybridRoot, r *BlockRef) T {
+	if !o.EKeepsValues() {
+		value, _ := o.ELoadFeature(d.id, d.level.features()[d.index]).(T)
+		return value
+	}
 	b := r.block(d.level)
 	loaded := o.ELoadFeature(d.id, d.level.features()[d.index])
 	value, _ := loaded.(T)
