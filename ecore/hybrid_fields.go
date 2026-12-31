@@ -56,7 +56,8 @@ type LayoutProvider interface {
 
 // FieldsHeader is the header of a block of typed fields of at most 32 fields, its first field: a
 // bit per field, claimed by the one writing it, then published. One word: the published bits in
-// its low half, the claimed bits in its high half.
+// its low half, the claimed bits in its high half. The claimed bit of a 32nd field seals the block
+// of a level of fewer fields (Level.seal).
 //
 // A block of more than 32 fields, up to 64, has a WideFieldsHeader instead: the published bits
 // take the whole word, and the claimed bits a word of their own. The published bits being the
@@ -80,12 +81,9 @@ func (h *FieldsHeader) has(bit uint64) bool { return h.word.Load()&bit != 0 }
 
 func (h *FieldsHeader) publish(bit uint64) { h.word.Or(bit) }
 
-// await returns once the field of bit, claimed by another caller, is published: as soon as written.
-func (h *FieldsHeader) await(bit uint64) {
-	for h.word.Load()&bit == 0 {
-		runtime.Gosched()
-	}
-}
+// init writes the word of the header of a block nobody else holds yet: plainly, without the cost of
+// an atomic store, as the block itself is published by one.
+func (h *FieldsHeader) init(word uint64) { *(*uint64)(unsafe.Pointer(&h.word)) = word }
 
 // wide returns the WideFieldsHeader of h, the header of a block of a wide level.
 func (h *FieldsHeader) wide() *WideFieldsHeader { return (*WideFieldsHeader)(unsafe.Pointer(h)) }
@@ -99,18 +97,17 @@ type BlockRef struct {
 }
 
 // block returns the block a load publishes in: taken before the read, so that a value read
-// before the fields are dropped is not published after.
+// before the fields are dropped is not published after. It is always one r held: a value that
+// nothing else holds would be lost in another.
 func (r *BlockRef) block(l *Level) *FieldsHeader {
-	if b := r.p.Load(); b != nil {
-		return b
-	}
-	b := l.newBlock()
-	if !r.p.CompareAndSwap(nil, b) {
-		if current := r.p.Load(); current != nil {
-			return current
+	for {
+		if b := r.p.Load(); b != nil {
+			return b
+		}
+		if b := l.newBlock(); r.p.CompareAndSwap(nil, b) {
+			return b
 		}
 	}
-	return b
 }
 
 // clear drops the block.
@@ -120,14 +117,16 @@ func (r *BlockRef) clear() {
 	}
 }
 
-// replace replaces the block by a copy without the fields of clear, set by set when not nil: a
-// load that read the store before the change publishes in the replaced block.
+// replace replaces the block by a copy without the fields of clear, set by set when not nil. The
+// block is sealed first: a field published in it meanwhile is in the copy. A load that read the store
+// before the change publishes nothing, or, in a block that is not sealed, in the replaced one.
 func (r *BlockRef) replace(l *Level, clear uint64, set func(*FieldsHeader)) {
 	for {
 		b := r.p.Load()
 		if b == nil && set == nil {
 			return
 		}
+		l.seal(b)
 		next := l.without(b, clear)
 		if set != nil {
 			set(next)
@@ -253,6 +252,9 @@ type Level struct {
 	// wide is set for a block with a WideFieldsHeader, of up to 64 fields, rather than a
 	// FieldsHeader, of up to 32.
 	wide bool
+	// sealed is the bit of the word of a FieldsHeader that seals the block (seal), 0 for a level of
+	// 32 fields or more, whose blocks have no bit left for it.
+	sealed uint64
 }
 
 // NewLevel returns the level of the typed fields of class, in a block B held by a Fields at offset
@@ -291,15 +293,56 @@ func (l *Level) add(f field, i *fieldInfo) {
 	}
 	i.field = f
 	l.fields = append(l.fields, f)
+	l.sealed = 0
+	if !l.wide && len(l.fields) < compactFields {
+		l.sealed = 1 << (2*compactFields - 1)
+	}
 }
 
-// claim claims the field of bit of block b for its caller, which writes it then publishes it. It
-// returns false when the field is claimed already.
+// claim claims the field of bit of block b for its caller, which writes it then publishes it, and
+// calls nothing in between: seal and await wait for it. It returns false when the field is claimed
+// already, or b sealed.
 func (l *Level) claim(b *FieldsHeader, bit uint64) bool {
 	if l.wide {
 		return b.wide().claimed.Or(bit)&bit == 0
 	}
-	return b.word.Or(bit<<compactFields)&(bit<<compactFields) == 0
+	for {
+		word := b.word.Load()
+		if word&(bit|bit<<compactFields|l.sealed) != 0 {
+			return false
+		}
+		if b.word.CompareAndSwap(word, word|bit<<compactFields) {
+			return true
+		}
+	}
+}
+
+// seal seals b, and returns once the fields claimed in it are published: b holds its final values.
+// It is sealed before it is read for a copy, so that no value published in it is lost by the copy: a
+// writer finding it sealed publishes in the block that replaces it. The block of a level of 32
+// fields or more is not sealed: it may lose one, loaded again from the object.
+func (l *Level) seal(b *FieldsHeader) {
+	if l.sealed == 0 || b == nil {
+		return
+	}
+	for word := b.word.Or(l.sealed); word>>compactFields&^word&(l.sealed>>compactFields-1) != 0; word = b.word.Load() {
+		runtime.Gosched()
+	}
+}
+
+// await returns true once the field of bit, which claim refused, is published, as soon as it is
+// written; false when it is not claimed, but b sealed.
+func (l *Level) await(b *FieldsHeader, bit uint64) bool {
+	for {
+		word := b.word.Load()
+		if word&bit != 0 {
+			return true
+		}
+		if l.sealed != 0 && word&(bit<<compactFields) == 0 {
+			return false
+		}
+		runtime.Gosched()
+	}
 }
 
 // published returns the bits of the fields published in block b.
@@ -314,10 +357,10 @@ func (l *Level) published(b *FieldsHeader) uint64 {
 func (l *Level) init(b *FieldsHeader, mask uint64) {
 	if l.wide {
 		b.wide().claimed.Store(mask)
-		b.word.Store(mask)
+		b.init(mask)
 		return
 	}
-	b.word.Store(mask | mask<<compactFields)
+	b.init(mask | mask<<compactFields)
 }
 
 // without returns a new block holding the published fields of b but those of clear: a field is
@@ -421,6 +464,7 @@ func (d *ValueField[T]) swap(r *BlockRef, old, value T) {
 		if b == nil || !b.has(d.bit) || *at[T](b, d.offset) != old {
 			return
 		}
+		d.level.seal(b)
 		next := d.level.without(b, 0)
 		*at[T](next, d.offset) = value
 		if r.p.CompareAndSwap(b, next) {
@@ -518,17 +562,25 @@ func (d *ListField) copy(dst, src *FieldsHeader) {
 //
 // The list is made before its field is claimed: nothing is called between a claim and its
 // publication, so that a field claimed is published at once, whatever the store does, a load that
-// panics included. A list made while another reader published its own is dropped.
+// panics included. A list made while another reader published its own, or while the block was
+// sealed, is dropped.
 func (d *ListField) Load(o HybridRoot, r *BlockRef) EList {
-	b := r.block(d.level)
-	list := o.ELoadList(d.id)
-	if d.level.claim(b, d.bit) {
-		*at[EList](b, d.offset) = list
-		b.publish(d.bit)
-		return list
+	for {
+		b := r.block(d.level)
+		list := o.ELoadList(d.id)
+		if d.level.claim(b, d.bit) {
+			*at[EList](b, d.offset) = list
+			b.publish(d.bit)
+			return list
+		}
+		if d.level.await(b, d.bit) {
+			return *at[EList](b, d.offset)
+		}
+		// sealed: wait for the block that replaces it, a list made meanwhile would be dropped too
+		for r.p.Load() == b {
+			runtime.Gosched()
+		}
 	}
-	b.await(d.bit)
-	return *at[EList](b, d.offset)
 }
 
 // Get returns the list of the feature.

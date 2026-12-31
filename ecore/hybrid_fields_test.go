@@ -124,6 +124,101 @@ func TestLevel_WithoutKeepsTheFields(t *testing.T) {
 	}
 }
 
+// A level of fewer than 32 fields seals its blocks: a sealed block takes no other field, and seal
+// waits for those claimed before.
+func TestLevel_Seal(t *testing.T) {
+	assert.Zero(t, newTestLevel[compactTestFields](32, unsafe.Offsetof(compactTestFields{}.v)).sealed)
+	assert.Zero(t, newTestLevel[wideTestFields](3, unsafe.Offsetof(wideTestFields{}.v)).sealed)
+	l := newTestLevel[compactTestFields](31, unsafe.Offsetof(compactTestFields{}.v))
+	require.NotZero(t, l.sealed)
+
+	b := l.newBlock()
+	require.True(t, l.claim(b, 1<<30))
+	sealed := make(chan struct{})
+	go func() {
+		defer close(sealed)
+		l.seal(b)
+	}()
+	require.Eventually(t, func() bool { return b.word.Load()&l.sealed != 0 }, 5*time.Second, time.Millisecond)
+	assert.False(t, l.claim(b, 1<<0), "sealed")
+	assert.False(t, l.await(b, 1<<0), "sealed, not claimed")
+	select {
+	case <-sealed:
+		assert.Fail(t, "sealed before the field claimed is published")
+	case <-time.After(10 * time.Millisecond):
+	}
+	b.publish(1 << 30)
+	done(t, sealed, "seal waits for a field published")
+	assert.Equal(t, uint64(1<<30), l.published(b))
+	assert.True(t, l.await(b, 1<<30))
+	l.seal(b)
+	next := l.without(b, 0)
+	assert.Equal(t, uint64(1<<30), l.published(next))
+	assert.True(t, l.claim(next, 1<<0), "the copy is not sealed")
+}
+
+// A block to publish in is one the object holds, or held, when others make and drop its block
+// meanwhile: what is published in another is lost.
+func TestBlockRef_BlockIsHeld(t *testing.T) {
+	l := newTestLevel[compactTestFields](3, unsafe.Offsetof(compactTestFields{}.v))
+	var r BlockRef
+	var got [4][]*FieldsHeader
+	var makers, dropper sync.WaitGroup
+	for i := range got {
+		makers.Go(func() {
+			for range 20000 {
+				got[i] = append(got[i], r.block(l))
+			}
+		})
+	}
+	held := map[*FieldsHeader]bool{}
+	var stop atomic.Bool
+	dropper.Go(func() {
+		for !stop.Load() {
+			if b := r.p.Load(); b != nil && r.p.CompareAndSwap(b, nil) {
+				held[b] = true
+			}
+		}
+	})
+	makers.Wait()
+	stop.Store(true)
+	dropper.Wait()
+	held[r.p.Load()] = true
+	lost := 0
+	for _, blocks := range got {
+		for _, b := range blocks {
+			if !held[b] {
+				lost++
+			}
+		}
+	}
+	assert.Zero(t, lost, "blocks the object never held")
+}
+
+// The field being written in a block while another field is replaced is in the copy of the block.
+func TestBlockRef_ReplaceKeepsTheFieldBeingWritten(t *testing.T) {
+	l := newTestLevel[compactTestFields](3, unsafe.Offsetof(compactTestFields{}.v))
+	written, replaced := l.fields[0].(*ValueField[int]), l.fields[1].(*ValueField[int])
+	var r BlockRef
+	b := r.block(l)
+	require.True(t, l.claim(b, written.bit))
+	copied := make(chan struct{})
+	go func() {
+		defer close(copied)
+		replaced.replaceOf(&r, 1)
+		replaced.replaceOf(&r, 2)
+	}()
+	require.Eventually(t, func() bool { return b.word.Load()&l.sealed != 0 }, 5*time.Second, time.Millisecond)
+	assert.Same(t, b, r.p.Load(), "the block is not replaced before its field is published")
+	*at[int](b, written.offset) = 7
+	b.publish(written.bit)
+	done(t, copied, "the copy waits for a field published")
+	next := r.p.Load()
+	require.Equal(t, written.bit|replaced.bit, l.published(next))
+	assert.Equal(t, 7, *at[int](next, written.offset))
+	assert.Equal(t, 2, *at[int](next, replaced.offset))
+}
+
 // A reference whose object became a proxy, resolved by a getter while it is set to another object,
 // holds the object set.
 func TestValueField_LoadKeepsTheValueSetMeanwhile(t *testing.T) {
@@ -223,7 +318,7 @@ func TestLevel_ConcurrentClaims(t *testing.T) {
 							won.Add(1)
 							b.publish(tc.bit)
 						} else {
-							b.await(tc.bit)
+							assert.True(t, tc.l.await(b, tc.bit))
 							assert.True(t, b.has(tc.bit))
 						}
 					})
