@@ -27,6 +27,9 @@ type internalENotifyingList interface {
 	InverseRemove(object any, chain ENotificationChain) ENotificationChain
 }
 
+// The notifications of a list read nothing but its interfaces: they are methods of AbstractEList,
+// which the notifying lists call, whatever holds their elements.
+
 // BasicENotifyingList ...
 type BasicENotifyingList struct {
 	BasicEList
@@ -53,11 +56,11 @@ func newBasicENotifyingListFromData(data []any) *BasicENotifyingList {
 	return l
 }
 
-func (list *BasicENotifyingList) asENotifyingList() ENotifyingList {
+func (list *AbstractEList) asENotifyingList() ENotifyingList {
 	return list.interfaces.(ENotifyingList)
 }
 
-func (list *BasicENotifyingList) asInternal() internalENotifyingList {
+func (list *AbstractEList) asInternalNotifying() internalENotifyingList {
 	return list.interfaces.(internalENotifyingList)
 }
 
@@ -78,7 +81,7 @@ func (list *BasicENotifyingList) GetFeatureID() int {
 
 type notifyingListNotification struct {
 	AbstractNotification
-	list *BasicENotifyingList
+	list *AbstractEList
 }
 
 func (notif *notifyingListNotification) GetNotifier() ENotifier {
@@ -93,7 +96,7 @@ func (notif *notifyingListNotification) GetFeatureID() int {
 	return notif.list.asENotifyingList().GetFeatureID()
 }
 
-func (list *BasicENotifyingList) createNotification(eventType EventType, oldValue any, newValue any, position int) ENotification {
+func (list *AbstractEList) createNotification(eventType EventType, oldValue any, newValue any, position int) ENotification {
 	n := new(notifyingListNotification)
 	n.Initialize(n, eventType, oldValue, newValue, position)
 	n.list = list
@@ -103,7 +106,7 @@ func (list *BasicENotifyingList) createNotification(eventType EventType, oldValu
 // isNotificationRequired reports whether the notifier of the list delivers notifications and has
 // adapters to deliver them to. It does not create the adapter list of a notifier that has none:
 // EAdapters would, and the notifier would then require notifications for every later change.
-func (list *BasicENotifyingList) isNotificationRequired() bool {
+func (list *AbstractEList) isNotificationRequired() bool {
 	notifier := list.asENotifyingList().GetNotifier()
 	if notifier == nil || !notifier.EDeliver() {
 		return false
@@ -115,7 +118,7 @@ func (list *BasicENotifyingList) isNotificationRequired() bool {
 	return !notifier.EAdapters().Empty()
 }
 
-func (list *BasicENotifyingList) createAndAddNotification(ns ENotificationChain, eventType EventType, oldValue any, newValue any, position int) ENotificationChain {
+func (list *AbstractEList) createAndAddNotification(ns ENotificationChain, eventType EventType, oldValue any, newValue any, position int) ENotificationChain {
 	notifications := ns
 	if list.isNotificationRequired() {
 		notification := list.createNotification(eventType, oldValue, newValue, position)
@@ -128,13 +131,13 @@ func (list *BasicENotifyingList) createAndAddNotification(ns ENotificationChain,
 	return notifications
 }
 
-func (list *BasicENotifyingList) createAndDispatchNotification(notifications ENotificationChain, eventType EventType, oldValue any, newValue any, position int) {
+func (list *AbstractEList) createAndDispatchNotification(notifications ENotificationChain, eventType EventType, oldValue any, newValue any, position int) {
 	list.createAndDispatchNotificationFn(notifications, func() ENotification {
 		return list.createNotification(eventType, oldValue, newValue, position)
 	})
 }
 
-func (list *BasicENotifyingList) createAndDispatchNotificationFn(notifications ENotificationChain, createNotification func() ENotification) {
+func (list *AbstractEList) createAndDispatchNotificationFn(notifications ENotificationChain, createNotification func() ENotification) {
 	if list.isNotificationRequired() {
 		notification := createNotification()
 		if notifications != nil {
@@ -190,7 +193,11 @@ func (list *BasicENotifyingList) InverseRemove(object any, notifications ENotifi
 
 // AddWithNotification ...
 func (list *BasicENotifyingList) AddWithNotification(object any, notifications ENotificationChain) ENotificationChain {
-	notifyingList := list.asInternal()
+	return list.addWithNotification(object, notifications)
+}
+
+func (list *AbstractEList) addWithNotification(object any, notifications ENotificationChain) ENotificationChain {
+	notifyingList := list.asInternalNotifying()
 	index := notifyingList.Size()
 	notifyingList.PerformAdd(object)
 	return list.createAndAddNotification(notifications, ADD, nil, object, index)
@@ -198,7 +205,11 @@ func (list *BasicENotifyingList) AddWithNotification(object any, notifications E
 
 // RemoveWithNotification ...
 func (list *BasicENotifyingList) RemoveWithNotification(object any, notifications ENotificationChain) ENotificationChain {
-	notifyingList := list.asInternal()
+	return list.removeWithNotification(object, notifications)
+}
+
+func (list *AbstractEList) removeWithNotification(object any, notifications ENotificationChain) ENotificationChain {
+	notifyingList := list.asInternalNotifying()
 	index := notifyingList.IndexOf(object)
 	if index != -1 {
 
@@ -210,35 +221,55 @@ func (list *BasicENotifyingList) RemoveWithNotification(object any, notification
 
 // SetWithNotification ...
 func (list *BasicENotifyingList) SetWithNotification(index int, object any, notifications ENotificationChain) ENotificationChain {
-	notifyingList := list.asInternal()
+	return list.setWithNotification(index, object, notifications)
+}
+
+func (list *AbstractEList) setWithNotification(index int, object any, notifications ENotificationChain) ENotificationChain {
+	notifyingList := list.asInternalNotifying()
 	oldObject := notifyingList.PerformSet(index, object)
 	return list.createAndAddNotification(notifications, SET, oldObject, object, index)
 }
 
 func (list *BasicENotifyingList) DoAdd(object any) {
+	list.notifyingAdd(object)
+}
+
+func (list *AbstractEList) notifyingAdd(object any) {
 	index := list.asEList().Size()
-	notifyingList := list.asInternal()
+	notifyingList := list.asInternalNotifying()
 	notifyingList.PerformAdd(object)
 	notifications := notifyingList.InverseAdd(object, nil)
 	list.createAndDispatchNotification(notifications, ADD, nil, object, index)
 }
 
 func (list *BasicENotifyingList) DoAddAll(collection Collection) bool {
-	notifyingList := list.asInternal()
-	return list.DoInsertAll(notifyingList.Size(), collection)
+	return list.notifyingAddAll(collection)
+}
+
+func (list *AbstractEList) notifyingAddAll(collection Collection) bool {
+	notifyingList := list.asInternalNotifying()
+	return list.notifyingInsertAll(notifyingList.Size(), collection)
 }
 
 func (list *BasicENotifyingList) DoInsert(index int, object any) {
-	notifyingList := list.asInternal()
+	list.notifyingInsert(index, object)
+}
+
+func (list *AbstractEList) notifyingInsert(index int, object any) {
+	notifyingList := list.asInternalNotifying()
 	notifyingList.PerformInsert(index, object)
 	notifications := notifyingList.InverseAdd(object, nil)
 	list.createAndDispatchNotification(notifications, ADD, nil, object, index)
 }
 
-// DoInsertAll inserts the elements of l at index. The elements are read once, before the
+func (list *BasicENotifyingList) DoInsertAll(index int, l Collection) bool {
+	return list.notifyingInsertAll(index, l)
+}
+
+// notifyingInsertAll inserts the elements of l at index. The elements are read once, before the
 // insertion: when l is the list itself, reading it afterwards gave the list after the insertion
 // (audit B11).
-func (list *BasicENotifyingList) DoInsertAll(index int, l Collection) bool {
+func (list *AbstractEList) notifyingInsertAll(index int, l Collection) bool {
 	if l.Empty() {
 		return false
 	}
@@ -247,7 +278,7 @@ func (list *BasicENotifyingList) DoInsertAll(index int, l Collection) bool {
 		elements = slices.Clone(elements)
 		l = NewImmutableEList(elements)
 	}
-	notifyingList := list.asInternal()
+	notifyingList := list.asInternalNotifying()
 	result := notifyingList.PerformInsertAll(index, l)
 	var notifications ENotificationChain = NewNotificationChain()
 	for _, element := range elements {
@@ -264,7 +295,11 @@ func (list *BasicENotifyingList) DoInsertAll(index int, l Collection) bool {
 }
 
 func (list *BasicENotifyingList) DoSet(index int, newObject any) any {
-	notifyingList := list.asInternal()
+	return list.notifyingSet(index, newObject)
+}
+
+func (list *AbstractEList) notifyingSet(index int, newObject any) any {
+	notifyingList := list.asInternalNotifying()
 	oldObject := notifyingList.PerformSet(index, newObject)
 	if !equalValues(newObject, oldObject) {
 		var notifications ENotificationChain
@@ -276,7 +311,11 @@ func (list *BasicENotifyingList) DoSet(index int, newObject any) any {
 }
 
 func (list *BasicENotifyingList) DoClear() []any {
-	notifyingList := list.asInternal()
+	return list.notifyingClear()
+}
+
+func (list *AbstractEList) notifyingClear() []any {
+	notifyingList := list.asInternalNotifying()
 	oldData := notifyingList.PerformClear()
 	if len(oldData) == 0 {
 		list.createAndDispatchNotification(nil, REMOVE_MANY, []any{}, nil, -1)
@@ -298,14 +337,22 @@ func (list *BasicENotifyingList) DoClear() []any {
 }
 
 func (list *BasicENotifyingList) DoMove(oldIndex, newIndex int) any {
-	notifyingList := list.asInternal()
+	return list.notifyingMove(oldIndex, newIndex)
+}
+
+func (list *AbstractEList) notifyingMove(oldIndex, newIndex int) any {
+	notifyingList := list.asInternalNotifying()
 	oldObject := notifyingList.PerformMove(oldIndex, newIndex)
 	list.createAndDispatchNotification(nil, MOVE, oldIndex, oldObject, newIndex)
 	return oldObject
 }
 
 func (list *BasicENotifyingList) DoRemove(index int) any {
-	notifyingList := list.asInternal()
+	return list.notifyingRemove(index)
+}
+
+func (list *AbstractEList) notifyingRemove(index int) any {
+	notifyingList := list.asInternalNotifying()
 	oldObject := notifyingList.PerformRemove(index)
 	// inverse remove
 	var notifications ENotificationChain
@@ -316,7 +363,11 @@ func (list *BasicENotifyingList) DoRemove(index int) any {
 }
 
 func (list *BasicENotifyingList) DoRemoveRange(fromIndex int, toIndex int) []any {
-	notifyingList := list.asInternal()
+	return list.notifyingRemoveRange(fromIndex, toIndex)
+}
+
+func (list *AbstractEList) notifyingRemoveRange(fromIndex int, toIndex int) []any {
+	notifyingList := list.asInternalNotifying()
 	objects := notifyingList.PerformRemoveRange(fromIndex, toIndex)
 	if len(objects) > 0 {
 		// inverse remove
@@ -342,17 +393,21 @@ func (list *BasicENotifyingList) DoRemoveRange(fromIndex int, toIndex int) []any
 }
 
 func (list *BasicENotifyingList) RemoveAll(collection Collection) bool {
-	return list.doRemoveAll(
+	return list.notifyingRemoveAll(collection)
+}
+
+func (list *AbstractEList) notifyingRemoveAll(collection Collection) bool {
+	return list.notifyingRemoveAllFunc(
 		collection,
 		func(index int, other any) bool {
-			return equalValues(list.asInternal().DoGet(index), other)
+			return equalValues(list.asInternalNotifying().DoGet(index), other)
 		})
 }
 
-func (list *BasicENotifyingList) doRemoveAll(collection Collection, getAndCompare func(int, any) bool) bool {
+func (list *AbstractEList) notifyingRemoveAllFunc(collection Collection, getAndCompare func(int, any) bool) bool {
 	var positions []any
 	var removed []any
-	notifyingList := list.asInternal()
+	notifyingList := list.asInternalNotifying()
 
 	// compute positions and removed objects
 	if !collection.Empty() {

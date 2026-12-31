@@ -77,7 +77,7 @@ func (list *basicEObjectList) GetUnResolvedList() EList {
 // other proxies stay unresolved (audit B08).
 func (list *basicEObjectList) RemoveAll(collection Collection) bool {
 	resolvedIndex, resolved := -1, any(nil)
-	return list.doRemoveAll(collection, func(i int, a any) bool {
+	return list.notifyingRemoveAllFunc(collection, func(i int, a any) bool {
 		e := list.data[i]
 		if e == a {
 			return true
@@ -348,7 +348,7 @@ func (list *unResolvedBasicEObjectList) RemoveWithNotification(object any, notif
 }
 
 func (list *unResolvedBasicEObjectList) RemoveAll(c Collection) bool {
-	return list.delegate.doRemoveAll(c, func(i int, a any) bool {
+	return list.delegate.notifyingRemoveAllFunc(c, func(i int, a any) bool {
 		return list.delegate.data[i] == a
 	})
 }

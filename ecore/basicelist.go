@@ -58,7 +58,7 @@ func NewUniqueBasicEList(data []any) *BasicEList {
 	return a
 }
 
-func (list *BasicEList) asEListCallbacks() listCallBacks {
+func (list *AbstractEList) asEListCallbacks() listCallBacks {
 	return list.interfaces.(listCallBacks)
 }
 
