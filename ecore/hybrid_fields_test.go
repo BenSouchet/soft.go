@@ -215,8 +215,6 @@ func TestLevel_ConcurrentClaims(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			for range 200 {
 				b := tc.l.newBlock()
-				var r BlockRef
-				r.p.Store(b)
 				var won atomic.Int32
 				var wg sync.WaitGroup
 				for range 8 {
@@ -225,7 +223,8 @@ func TestLevel_ConcurrentClaims(t *testing.T) {
 							won.Add(1)
 							b.publish(tc.bit)
 						} else {
-							assert.True(t, b.await(&r, tc.bit))
+							b.await(tc.bit)
+							assert.True(t, b.has(tc.bit))
 						}
 					})
 				}
@@ -255,9 +254,9 @@ func (s *failingSizeStore) Size(object EObject, feature EStructuralFeature) int 
 	return s.hybridTestStore.Size(object, feature)
 }
 
-// A load of a list that panics gives its field back: the reader waiting for it and the later ones
-// load it again, they spun for ever; the fields published before are kept (audit E11).
-func TestListField_LoadPanicGivesTheFieldBack(t *testing.T) {
+// A load of a list that panics leaves its field free: a reader meanwhile and the later ones load it
+// again; the fields published before are kept (audit E11).
+func TestListField_LoadPanicLeavesTheFieldFree(t *testing.T) {
 	store := &failingSizeStore{hybridTestStore: newHybridTestStore(), loading: make(chan struct{}), release: make(chan struct{})}
 	o := newHybridTestObject(store)
 	o.SetName("a")
@@ -284,14 +283,63 @@ func TestListField_LoadPanicGivesTheFieldBack(t *testing.T) {
 	assert.NotNil(t, o.fields.Published(1<<0), "the name is still published")
 }
 
-// stubHybridRoot is an object whose loads of values are given by the test.
+// stubHybridRoot is an object whose loads of values and lists are given by the test.
 type stubHybridRoot struct {
 	*hybridTestObject
 	loadFeature func(featureID int) any
+	loadList    func(featureID int) EList
 }
 
 func (s *stubHybridRoot) ELoadFeature(featureID int, _ EStructuralFeature) any {
 	return s.loadFeature(featureID)
+}
+
+func (s *stubHybridRoot) ELoadList(featureID int) EList { return s.loadList(featureID) }
+
+// done waits for the goroutine that closes c, or fails.
+func done(t *testing.T, c <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-c:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, message)
+	}
+}
+
+// A list being made claims nothing: the other readers and the writers do not wait for it, and it is
+// dropped when another reader published its own meanwhile.
+func TestListField_LoadClaimsNothingWhileMaking(t *testing.T) {
+	o := newHybridTestObject(newHybridTestStore())
+	making, release := make(chan struct{}), make(chan struct{})
+	var loads atomic.Int32
+	root := &stubHybridRoot{hybridTestObject: o, loadList: func(int) EList {
+		if loads.Add(1) == 1 {
+			close(making)
+			<-release
+		}
+		return NewEmptyBasicEList()
+	}}
+	var first EList
+	read := make(chan struct{})
+	go func() {
+		defer close(read)
+		first = hybridTestItemsField.Get(root, o.fields.Ref())
+	}()
+	<-making
+
+	var second EList
+	other := make(chan struct{})
+	go func() {
+		defer close(other)
+		second = hybridTestItemsField.Get(root, o.fields.Ref())
+	}()
+	done(t, other, "a reader waits for the list another one makes")
+
+	close(release)
+	done(t, read, "the first reader does not return")
+	assert.Same(t, second, first, "the list published")
+	assert.Same(t, second, hybridTestItemsField.Get(root, o.fields.Ref()))
+	assert.Equal(t, int32(2), loads.Load())
 }
 
 // hybridTestGroupClass is a class with a list of references resolving their proxies.
