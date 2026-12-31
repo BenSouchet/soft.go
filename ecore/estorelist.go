@@ -22,8 +22,10 @@ import (
 // writers, which hold mutex: readers read it without lock. An element added at the end is written
 // past the length of the published cache, which the readers of an older state don't read: adding
 // is amortized O(1). The other changes of the cache copy it.
+//
+// It embeds no BasicENotifyingList, whose slice it would leave empty: 32 bytes for each list.
 type EStoreList struct {
-	BasicENotifyingList
+	AbstractEList
 	state   atomic.Pointer[eStoreListState]
 	mutex   sync.Mutex
 	owner   EObject
@@ -554,6 +556,73 @@ func (list *EStoreList) PerformMove(oldIndex, newIndex int) any {
 	}
 	return result
 }
+
+// AddWithNotification ...
+func (list *EStoreList) AddWithNotification(object any, notifications ENotificationChain) ENotificationChain {
+	return list.addWithNotification(object, notifications)
+}
+
+// RemoveWithNotification ...
+func (list *EStoreList) RemoveWithNotification(object any, notifications ENotificationChain) ENotificationChain {
+	return list.removeWithNotification(object, notifications)
+}
+
+// SetWithNotification ...
+func (list *EStoreList) SetWithNotification(index int, object any, notifications ENotificationChain) ENotificationChain {
+	return list.setWithNotification(index, object, notifications)
+}
+
+func (list *EStoreList) DoAdd(object any) {
+	list.notifyingAdd(object)
+}
+
+func (list *EStoreList) DoAddAll(collection Collection) bool {
+	return list.notifyingAddAll(collection)
+}
+
+func (list *EStoreList) DoInsert(index int, object any) {
+	list.notifyingInsert(index, object)
+}
+
+func (list *EStoreList) DoInsertAll(index int, collection Collection) bool {
+	return list.notifyingInsertAll(index, collection)
+}
+
+func (list *EStoreList) DoSet(index int, newObject any) any {
+	return list.notifyingSet(index, newObject)
+}
+
+func (list *EStoreList) DoClear() []any {
+	return list.notifyingClear()
+}
+
+func (list *EStoreList) DoMove(oldIndex, newIndex int) any {
+	return list.notifyingMove(oldIndex, newIndex)
+}
+
+func (list *EStoreList) DoRemove(index int) any {
+	return list.notifyingRemove(index)
+}
+
+func (list *EStoreList) DoRemoveRange(fromIndex int, toIndex int) []any {
+	return list.notifyingRemoveRange(fromIndex, toIndex)
+}
+
+func (list *EStoreList) RemoveAll(collection Collection) bool {
+	return list.notifyingRemoveAll(collection)
+}
+
+// The changes of the list, for the lists built on it to override.
+
+func (list *EStoreList) DidAdd(index int, elem any) {}
+
+func (list *EStoreList) DidSet(index int, newElem any, oldElem any) {}
+
+func (list *EStoreList) DidRemove(index int, old any) {}
+
+func (list *EStoreList) DidClear(oldObjects []any) {}
+
+func (list *EStoreList) DidMove(newIndex int, movedObject any, oldIndex int) {}
 
 func (list *EStoreList) DoGet(index int) any {
 	state := list.state.Load()
