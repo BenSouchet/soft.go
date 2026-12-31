@@ -10,6 +10,7 @@
 package ecore
 
 import (
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -146,6 +147,59 @@ func TestValueField_LoadKeepsTheValueSetMeanwhile(t *testing.T) {
 	}
 	assert.Same(t, resolved, hybridTestRefField.Get(root, o.fields.Ref()))
 	assert.Same(t, set, field(), "the object set meanwhile is kept")
+}
+
+// boxedSink keeps the values read by TestValueField_ReflectiveReadAllocatesNothing.
+var boxedSink any
+
+type (
+	boxedTestString string
+	boxedTestStruct struct{ a, b int32 }
+	boxedTestOne    struct{ p *int }
+)
+
+// testBoxed checks the reflective reads of a field published with value, then given other.
+func testBoxed[T comparable](t *testing.T, name string, value, other T) {
+	t.Run(name, func(t *testing.T) {
+		type fields struct {
+			FieldsHeader
+			_ int8
+			v T
+		}
+		d := Value[T](NewLevel[fields](hybridTestClass, 0), 0, 0, unsafe.Offsetof(fields{}.v), Plain)
+		var r BlockRef
+		r.block(d.level)
+		d.replaceOf(&r, value)
+		assert.Zero(t, testing.AllocsPerRun(100, func() { boxedSink = d.value(nil, &r) }))
+		read := boxedSink
+		assert.Equal(t, any(value), read)
+		assert.True(t, read == any(value))
+		d.replaceOf(&r, other)
+		runtime.GC()
+		assert.Equal(t, any(value), read, "a value read is not changed by a set")
+		assert.Equal(t, any(other), d.value(nil, &r))
+	})
+}
+
+// The reflective read of a published field allocates nothing, whatever its type.
+func TestValueField_ReflectiveReadAllocatesNothing(t *testing.T) {
+	one := 1
+	testBoxed(t, "string", "a string of the heap", "b")
+	testBoxed(t, "enum", boxedTestString("a"), "b")
+	testBoxed(t, "bool", true, false)
+	testBoxed(t, "int", 1<<40, 2)
+	testBoxed[uint8](t, "uint8", 200, 2)
+	testBoxed[int32](t, "int32", 1<<20, 2)
+	testBoxed[int64](t, "int64", 1<<40, 2)
+	testBoxed[float32](t, "float32", 1.5, 2)
+	testBoxed(t, "float64", 1.5, 2)
+	testBoxed(t, "complex128", 1i, 2)
+	testBoxed(t, "struct", time.Unix(1, 2), time.Time{})
+	testBoxed(t, "array", [2]string{"a", "b"}, [2]string{})
+	testBoxed(t, "small struct", boxedTestStruct{1, 2}, boxedTestStruct{})
+	testBoxed(t, "struct of one pointer", boxedTestOne{&one}, boxedTestOne{})
+	testBoxed(t, "pointer", &one, nil)
+	testBoxed[EObject](t, "interface", newHybridTestObject(nil), newHybridTestObject(nil))
 }
 
 // Of the goroutines claiming a field at once, one only gets it.

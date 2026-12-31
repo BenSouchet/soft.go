@@ -197,8 +197,6 @@ type field interface {
 	setOf(o HybridRoot, r *BlockRef, value any) bool
 	// replaceOf publishes value, just set to the feature, in the field.
 	replaceOf(r *BlockRef, value any)
-	// isSetOf reports whether the feature is set, and whether the field answers it.
-	isSetOf(o HybridRoot, r *BlockRef) (isSet bool, answered bool)
 	// copy copies the field from src to dst.
 	copy(dst, src *FieldsHeader)
 }
@@ -211,9 +209,47 @@ type fieldInfo struct {
 	index  int     // the index of the field in its level
 	offset uintptr // the offset of the field in the block
 	flags  FieldFlags
+	field  field // the field itself
+	// typ is the type word of the interfaces that point to the field (boxed), nil for none.
+	typ unsafe.Pointer
 }
 
 func (i *fieldInfo) info() *fieldInfo { return i }
+
+// value returns the value of the field in r, loaded if it is not published.
+func (i *fieldInfo) value(o HybridRoot, r *BlockRef) any {
+	if i.typ != nil {
+		if b := r.p.Load(); b != nil && b.has(i.bit) {
+			return i.boxed(b)
+		}
+	}
+	return i.field.valueOf(o, r)
+}
+
+// boxed returns the value of the field published in b. The interface points to the field itself,
+// which is never written again, rather than to a copy: it allocates nothing, and keeps the block
+// alive.
+func (i *fieldInfo) boxed(b *FieldsHeader) (value any) {
+	*(*eface)(unsafe.Pointer(&value)) = eface{typ: i.typ, data: unsafe.Add(unsafe.Pointer(b), i.offset)}
+	return value
+}
+
+// eface is the layout of an interface value without method.
+type eface struct {
+	typ, data unsafe.Pointer
+}
+
+// indirectType returns the type word of the interfaces holding a T, if their data word points to the
+// value: the one of the zero value is then not nil. It returns nil for a T held in the data word
+// itself, as a pointer, and for an interface.
+func indirectType[T any]() unsafe.Pointer {
+	var zero T
+	value := any(zero)
+	if e := (*eface)(unsafe.Pointer(&value)); e.data != nil {
+		return e.typ
+	}
+	return nil
+}
 
 // at returns the field of the block of header h.
 func at[T any](h *FieldsHeader, offset uintptr) *T {
@@ -267,6 +303,7 @@ func (l *Level) add(f field, i *fieldInfo) {
 	if !l.wide && i.index >= compactFields {
 		panic(fmt.Sprintf("ecore: field %d of a level with a FieldsHeader, of at most %d fields: a WideFieldsHeader holds up to 64", i.index, compactFields))
 	}
+	i.field = f
 	l.fields = append(l.fields, f)
 }
 
@@ -346,7 +383,7 @@ func (d *ValueField[T]) isUnsettable() bool {
 
 // Value registers the field of the single-valued feature id at bit in l, at offset in the block.
 func Value[T comparable](l *Level, id int, bit int, offset uintptr, flags FieldFlags) *ValueField[T] {
-	f := &ValueField[T]{fieldInfo: fieldInfo{level: l, id: id, bit: 1 << bit, index: bit, offset: offset, flags: flags}}
+	f := &ValueField[T]{fieldInfo: fieldInfo{level: l, id: id, bit: 1 << bit, index: bit, offset: offset, flags: flags, typ: indirectType[T]()}}
 	l.add(f, &f.fieldInfo)
 	return f
 }
@@ -473,8 +510,6 @@ func (d *ValueField[T]) replaceOf(r *BlockRef, value any) {
 	})
 }
 
-func (d *ValueField[T]) isSetOf(HybridRoot, *BlockRef) (bool, bool) { return false, false }
-
 // ListField is the typed field of a many-valued feature: its list, kept by the changes of the
 // values, as it reads the current revision of the object.
 type ListField struct {
@@ -535,17 +570,12 @@ func (d *ListField) setOf(HybridRoot, *BlockRef, any) bool { return false }
 
 func (d *ListField) replaceOf(*BlockRef, any) {}
 
-// isSetOf reports a list set when it is not empty, without asking the store.
-func (d *ListField) isSetOf(o HybridRoot, r *BlockRef) (bool, bool) {
-	return !d.Get(o, r).Empty(), true
-}
-
 // Layout is the typed fields of a hybrid class: its levels, its own and those of the classes it
 // extends, and its fields by feature ID.
 type Layout struct {
 	levels []*Level
 	mu     sync.Mutex
-	byID   atomic.Pointer[[]field]
+	byID   atomic.Pointer[[]*fieldInfo]
 }
 
 // NewLayout returns the layout of a class whose own fields are level, extending the class of
@@ -561,20 +591,20 @@ func NewLayout(parent *Layout, level *Level) *Layout {
 
 // index builds the fields by feature ID, at first use: the fields register themselves in the
 // levels after the layout is made.
-func (l *Layout) index() []field {
+func (l *Layout) index() []*fieldInfo {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if byID := l.byID.Load(); byID != nil {
 		return *byID
 	}
-	var byID []field
+	var byID []*fieldInfo
 	for _, level := range l.levels {
 		for _, f := range level.fields {
-			id := f.info().id
-			if id >= len(byID) {
-				byID = append(byID, make([]field, id+1-len(byID))...)
+			i := f.info()
+			if i.id >= len(byID) {
+				byID = append(byID, make([]*fieldInfo, i.id+1-len(byID))...)
 			}
-			byID[id] = f
+			byID[i.id] = i
 		}
 	}
 	l.byID.Store(&byID)
@@ -582,11 +612,11 @@ func (l *Layout) index() []field {
 }
 
 // field returns the field of featureID, nil for none.
-func (l *Layout) field(featureID int) field {
+func (l *Layout) field(featureID int) *fieldInfo {
 	if l == nil {
 		return nil
 	}
-	var byID []field
+	var byID []*fieldInfo
 	if p := l.byID.Load(); p != nil {
 		byID = *p
 	} else {
@@ -616,8 +646,8 @@ func (l *Layout) clearFeatures(o HybridRoot, featureIDs []int) {
 	for _, level := range l.levels {
 		var bits uint64
 		for _, featureID := range featureIDs {
-			if f := l.field(featureID); f != nil && f.info().level == level && f.info().flags&list == 0 {
-				bits |= f.info().bit
+			if f := l.field(featureID); f != nil && f.level == level && f.flags&list == 0 {
+				bits |= f.bit
 			}
 		}
 		if bits != 0 {
@@ -627,9 +657,9 @@ func (l *Layout) clearFeatures(o HybridRoot, featureIDs []int) {
 }
 
 // fieldOf returns the typed field of featureID and its block reference in o, nil for none.
-func (l *Layout) fieldOf(o HybridRoot, featureID int) (field, *BlockRef) {
+func (l *Layout) fieldOf(o HybridRoot, featureID int) (*fieldInfo, *BlockRef) {
 	if f := l.field(featureID); f != nil {
-		return f, f.info().level.refOf(o)
+		return f, f.level.refOf(o)
 	}
 	return nil, nil
 }
@@ -638,8 +668,8 @@ func (l *Layout) fieldOf(o HybridRoot, featureID int) (field, *BlockRef) {
 // feature held by one (a reference or a list only when resolving), else the reflective read of
 // soft.go: the list that does not resolve its proxies for a list of references (audit E12).
 func (l *Layout) EGetFromID(o HybridRoot, featureID int, resolve bool) any {
-	if f, r := l.fieldOf(o, featureID); f != nil && (resolve || f.info().flags&(Reference|list) == 0) {
-		return f.valueOf(o, r)
+	if f, r := l.fieldOf(o, featureID); f != nil && (resolve || f.flags&(Reference|list) == 0) {
+		return f.value(o, r)
 	}
 	return o.EBaseGetFromID(featureID, resolve)
 }
@@ -647,19 +677,17 @@ func (l *Layout) EGetFromID(o HybridRoot, featureID int, resolve bool) any {
 // ESetFromID sets the feature featureID of o to value with its typed setter, for a plain feature
 // given a value of its type, else with the reflective write of soft.go.
 func (l *Layout) ESetFromID(o HybridRoot, featureID int, value any) {
-	if f, r := l.fieldOf(o, featureID); f != nil && f.info().flags&Plain != 0 && f.setOf(o, r, value) {
+	if f, r := l.fieldOf(o, featureID); f != nil && f.flags&Plain != 0 && f.field.setOf(o, r, value) {
 		return
 	}
 	o.EBaseSetFromID(featureID, value)
 }
 
 // EIsSetFromID reports whether the feature featureID of o is set: the list of a typed field when
-// it is not empty, else what soft.go answers.
+// it is not empty, without asking the store, else what soft.go answers.
 func (l *Layout) EIsSetFromID(o HybridRoot, featureID int) bool {
-	if f, r := l.fieldOf(o, featureID); f != nil {
-		if isSet, answered := f.isSetOf(o, r); answered {
-			return isSet
-		}
+	if f := l.field(featureID); f != nil && f.flags&list != 0 {
+		return !f.field.(*ListField).Get(o, f.level.refOf(o)).Empty()
 	}
 	return o.EBaseIsSetFromID(featureID)
 }
@@ -668,7 +696,7 @@ func (l *Layout) EIsSetFromID(o HybridRoot, featureID int) bool {
 // published, and false when no field holds it.
 func (l *Layout) Value(o HybridRoot, featureID int) (any, bool) {
 	if f, r := l.fieldOf(o, featureID); f != nil {
-		return f.valueOf(o, r), true
+		return f.value(o, r), true
 	}
 	return nil, false
 }
@@ -677,7 +705,7 @@ func (l *Layout) Value(o HybridRoot, featureID int) (any, bool) {
 // read does not go back to the store.
 func (l *Layout) Replace(o HybridRoot, featureID int, value any) {
 	if f, r := l.fieldOf(o, featureID); f != nil {
-		f.replaceOf(r, value)
+		f.field.replaceOf(r, value)
 	}
 }
 

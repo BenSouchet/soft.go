@@ -10,6 +10,10 @@
 package ecore
 
 import (
+	"runtime"
+	"runtime/debug"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -343,4 +347,44 @@ func TestCompactEStoreEObject_ClassAllocations(t *testing.T) {
 		}
 		_ = o.EClass()
 	}))
+}
+
+// inlineProbe is an object without class whose EStaticClass, called by its first EClass, tells
+// whether a function of its callers was inlined: a frame inlined has no Func.
+type inlineProbe struct {
+	CompactEStoreEObjectImpl
+	function string
+	inlined  bool
+}
+
+func (p *inlineProbe) EStaticClass() EClass {
+	pcs := make([]uintptr, 10)
+	frames := runtime.CallersFrames(pcs[:runtime.Callers(1, pcs)])
+	for more := true; more; {
+		var frame runtime.Frame
+		if frame, more = frames.Next(); strings.HasSuffix(frame.Function, p.function) {
+			p.inlined = frame.Func == nil
+			return GetPackage().GetEObject()
+		}
+	}
+	panic(p.function + " is not a caller")
+}
+
+// callStaticClass is inlined unless the compiler inlines nothing.
+func callStaticClass(p *inlineProbe) EClass { return p.EStaticClass() }
+
+// EClass, called by every reflective read and write, is inlined, whose cost is one below the most
+// the compiler allows: a field before the header, or a node more, is enough to lose it.
+func TestCompactEStoreEObject_EClassIsInlined(t *testing.T) {
+	control := &inlineProbe{function: ".callStaticClass"}
+	callStaticClass(control)
+	info, _ := debug.ReadBuildInfo()
+	race := info != nil && slices.Contains(info.Settings, debug.BuildSetting{Key: "-race", Value: "true"})
+	if !control.inlined || race || testing.CoverMode() != "" {
+		t.Skip("built without inlining, or with more code: the race detector, the coverage")
+	}
+	p := &inlineProbe{function: ".(*CompactEStoreEObjectImpl).EClass"}
+	p.SetInterfaces(p)
+	p.EClass()
+	assert.True(t, p.inlined, "go build -gcflags=-m=2 ./ecore gives the reason")
 }
