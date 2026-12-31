@@ -550,6 +550,40 @@ func (s *stubHybridRoot) ELoadFeature(featureID int, _ EStructuralFeature) any {
 
 func (s *stubHybridRoot) ELoadList(featureID int) EList { return s.loadList(featureID) }
 
+// keepingHybridRoot is an object which tells whether its fields keep the values they load.
+type keepingHybridRoot struct {
+	*hybridTestObject
+	keeps bool
+}
+
+func (k *keepingHybridRoot) EKeepsValues() bool { return k.keeps }
+
+// The getters of an object that keeps no value read its store each time and make no block for it, its
+// list is kept, and its values are published once it keeps them.
+func TestValueField_LoadOfARootKeepingNothing(t *testing.T) {
+	store := newHybridTestStore()
+	o := newHybridTestObject(store)
+	root := &keepingHybridRoot{hybridTestObject: o}
+	name := hybridTestClass().GetEStructuralFeature(hybridTestName)
+	for _, value := range []string{"a", "b"} {
+		store.Set(o, name, NO_INDEX, value, false)
+		assert.Equal(t, value, hybridTestNameField.Get(root, o.fields.Ref()))
+		read, ok := hybridTestLayout.Value(root, hybridTestName)
+		assert.True(t, ok)
+		assert.Equal(t, value, read, "the reflective read")
+	}
+	assert.Nil(t, o.fields.Ref().p.Load(), "no block")
+
+	list := hybridTestItemsField.Get(root, o.fields.Ref())
+	assert.Same(t, list, hybridTestItemsField.Get(root, o.fields.Ref()))
+	assert.Equal(t, "b", hybridTestNameField.Get(root, o.fields.Ref()))
+	assert.Nil(t, o.fields.Published(hybridTestNameField.bit), "nor in the block of the list")
+
+	root.keeps = true
+	assert.Equal(t, "b", hybridTestNameField.Get(root, o.fields.Ref()))
+	assert.NotNil(t, o.fields.Published(hybridTestNameField.bit))
+}
+
 // done waits for the goroutine that closes c, or fails.
 func done(t *testing.T, c <-chan struct{}, message string) {
 	t.Helper()

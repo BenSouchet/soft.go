@@ -24,6 +24,9 @@ import (
 // the store. The descriptors of the fields (Value, List) and the Layout of a class ask it what
 // depends on how it keeps its values. HybridEObjectImpl is the root over EStoreEObjectImpl; other
 // roots, such as the objects of a view, implement the same methods.
+//
+// A root may also implement EKeepsValues() bool: while it returns false, the typed getters of its
+// single-valued features read the store each time and publish nothing. Its lists are kept.
 type HybridRoot interface {
 	// EHybridBase returns the address of the root in its object: the levels of the fields of the
 	// classes find their blocks at their offsets from it.
@@ -46,6 +49,11 @@ type HybridRoot interface {
 	EBaseGetFromID(featureID int, resolve bool) any
 	EBaseSetFromID(featureID int, value any)
 	EBaseIsSetFromID(featureID int) bool
+}
+
+// valueKeeper is implemented by a root whose fields may keep no value (HybridRoot).
+type valueKeeper interface {
+	EKeepsValues() bool
 }
 
 // LayoutProvider is implemented by the hybrid classes: ELayout returns the Layout of the typed
@@ -466,7 +474,13 @@ func isProxy(value any) bool {
 // resolve, is not published, and is resolved again by the next read. A published object may
 // become a proxy after it was published, as an object of an unloaded resource, or one a decoder
 // gives its proxy URI after setting it: its field is replaced by the object resolved.
+//
+// A root that keeps no value publishes none, and is given no block for it.
 func (d *ValueField[T]) Load(o HybridRoot, r *BlockRef) T {
+	if keeper, ok := o.(valueKeeper); ok && !keeper.EKeepsValues() {
+		value, _ := o.ELoadFeature(d.id, d.level.features()[d.index]).(T)
+		return value
+	}
 	b := r.block(d.level)
 	reference := d.flags&Reference != 0
 	published := reference && b.has(d.bit)

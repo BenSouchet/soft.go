@@ -58,6 +58,16 @@ func BenchmarkHybridFields_Load(b *testing.B) {
 			o.GetItems()
 		}
 	})
+	for _, keeps := range []bool{true, false} {
+		b.Run(fmt.Sprintf("value/keeps=%t", keeps), func(b *testing.B) {
+			root := &keepingHybridRoot{hybridTestObject: o, keeps: keeps}
+			b.ReportAllocs()
+			for b.Loop() {
+				hybridTestLayout.ClearAll(o)
+				hybridTestNameField.Get(root, o.fields.Ref())
+			}
+		})
+	}
 	b.Run("second value", func(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
