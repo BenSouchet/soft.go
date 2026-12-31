@@ -370,22 +370,40 @@ func isProxy(value any) bool {
 // gives its proxy URI after setting it: its field is replaced by the object resolved.
 func (d *ValueField[T]) Load(o HybridRoot, r *BlockRef) T {
 	b := r.block(d.level)
+	reference := d.flags&Reference != 0
+	published := reference && b.has(d.bit)
+	var old T
+	if published {
+		old = *at[T](b, d.offset)
+	}
 	loaded := o.ELoadFeature(d.id, d.level.features()[d.index])
 	value, _ := loaded.(T)
-	reference := d.flags&Reference != 0
 	if reference && isProxy(loaded) {
 		return value
 	}
 	if d.level.claim(b, d.bit) {
 		*at[T](b, d.offset) = value
 		b.publish(d.bit)
-	} else if reference && b.has(d.bit) && isProxy(*at[T](b, d.offset)) {
-		r.replace(d.level, d.bit, func(next *FieldsHeader) {
-			*at[T](next, d.offset) = value
-			d.level.init(next, d.level.published(next)|d.bit)
-		})
+	} else if published && isProxy(old) {
+		d.swap(r, old, value)
 	}
 	return value
+}
+
+// swap replaces old by value in the field, unless it holds another value: one set since old was
+// read, which the load has resolved, is not lost.
+func (d *ValueField[T]) swap(r *BlockRef, old, value T) {
+	for {
+		b := r.p.Load()
+		if b == nil || !b.has(d.bit) || *at[T](b, d.offset) != old {
+			return
+		}
+		next := d.level.without(b, 0)
+		*at[T](next, d.offset) = value
+		if r.p.CompareAndSwap(b, next) {
+			return
+		}
+	}
 }
 
 // Get returns the value of the field, loaded if it is not published, or if it is a reference

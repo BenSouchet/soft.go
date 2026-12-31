@@ -123,6 +123,31 @@ func TestLevel_WithoutKeepsTheFields(t *testing.T) {
 	}
 }
 
+// A reference whose object became a proxy, resolved by a getter while it is set to another object,
+// holds the object set.
+func TestValueField_LoadKeepsTheValueSetMeanwhile(t *testing.T) {
+	o := newHybridTestObject(newHybridTestStore())
+	proxy, set, resolved := newHybridTestObject(nil), newHybridTestObject(nil), newHybridTestObject(nil)
+	root := &stubHybridRoot{hybridTestObject: o}
+	root.loadFeature = func(int) any { return resolved }
+	field := func() EObject { return o.fields.Published(hybridTestRefField.bit).ref }
+
+	hybridTestLayout.Replace(root, hybridTestRef, proxy)
+	proxy.ESetProxyURI(NewURI("file:///a#1"))
+	assert.Same(t, resolved, hybridTestRefField.Get(root, o.fields.Ref()))
+	assert.Same(t, resolved, field(), "the object resolved replaces the proxy")
+
+	proxy = newHybridTestObject(nil)
+	hybridTestLayout.Replace(root, hybridTestRef, proxy)
+	proxy.ESetProxyURI(NewURI("file:///a#2"))
+	root.loadFeature = func(int) any {
+		hybridTestLayout.Replace(root, hybridTestRef, set)
+		return resolved
+	}
+	assert.Same(t, resolved, hybridTestRefField.Get(root, o.fields.Ref()))
+	assert.Same(t, set, field(), "the object set meanwhile is kept")
+}
+
 // Of the goroutines claiming a field at once, one only gets it.
 func TestLevel_ConcurrentClaims(t *testing.T) {
 	for _, tc := range []struct {
@@ -203,6 +228,16 @@ func TestListField_LoadPanicGivesTheFieldBack(t *testing.T) {
 		require.FailNow(t, "the reader waits for ever for the list of the failed load")
 	}
 	assert.NotNil(t, o.fields.Published(1<<0), "the name is still published")
+}
+
+// stubHybridRoot is an object whose loads of values are given by the test.
+type stubHybridRoot struct {
+	*hybridTestObject
+	loadFeature func(featureID int) any
+}
+
+func (s *stubHybridRoot) ELoadFeature(featureID int, _ EStructuralFeature) any {
+	return s.loadFeature(featureID)
 }
 
 // hybridTestGroupClass is a class with a list of references resolving their proxies.
