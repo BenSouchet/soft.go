@@ -59,6 +59,10 @@ type LayoutProvider interface {
 // its low half, the claimed bits in its high half. The claimed bit of a 32nd field seals the block
 // of a level of fewer fields (Level.seal).
 //
+// A published field keeps its claimed bit when it was given to the object, as a list or by
+// Layout.Give, and loses it when it is a copy of what the object or its store holds elsewhere, or
+// the default value of an unset feature.
+//
 // A block of more than 32 fields, up to 64, has a WideFieldsHeader instead: the published bits
 // take the whole word, and the claimed bits a word of their own. The published bits being the
 // first word in both, reading them (has, publish) does not depend on the header; claiming
@@ -182,6 +186,10 @@ type field interface {
 	setOf(o HybridRoot, r *BlockRef, value any) bool
 	// replaceOf publishes value, just set to the feature, in the field.
 	replaceOf(r *BlockRef, value any)
+	// giveOf gives the field value, false if the field cannot hold it alone.
+	giveOf(r *BlockRef, value any) bool
+	// read returns the value of the field published in b.
+	read(b *FieldsHeader) any
 	// copy copies the field from src to dst.
 	copy(dst, src *FieldsHeader)
 }
@@ -253,7 +261,7 @@ type Level struct {
 	// FieldsHeader, of up to 32.
 	wide bool
 	// sealed is the bit of the word of a FieldsHeader that seals the block (seal), 0 for a level of
-	// 32 fields or more, whose blocks have no bit left for it.
+	// 32 fields or more, whose blocks have no bit left for it, and which is given no value then.
 	sealed uint64
 }
 
@@ -353,28 +361,52 @@ func (l *Level) published(b *FieldsHeader) uint64 {
 	return b.word.Load() & (1<<compactFields - 1)
 }
 
-// init claims and publishes the fields of mask in block b, which nobody else holds yet.
-func (l *Level) init(b *FieldsHeader, mask uint64) {
+// publishLoaded publishes the field of bit claimed in block b, as a copy of a value held elsewhere.
+func (l *Level) publishLoaded(b *FieldsHeader, bit uint64) {
 	if l.wide {
-		b.wide().claimed.Store(mask)
-		b.init(mask)
+		b.publish(bit)
 		return
 	}
-	b.init(mask | mask<<compactFields)
+	b.word.Add(bit - bit<<compactFields)
 }
 
-// without returns a new block holding the published fields of b but those of clear: a field is
-// read only once published, never written again then. An empty block for a nil one.
+// mark publishes the field of bit in block b, which nobody else holds yet, given or loaded.
+func (l *Level) mark(b *FieldsHeader, bit uint64, given bool) {
+	word := b.word.Load() | bit
+	if l.wide {
+		b.wide().claimed.Store(word)
+	} else if given {
+		word |= bit << compactFields
+	}
+	b.init(word)
+}
+
+// given reports whether the field of bit is published in block b as given to the object.
+func (l *Level) given(b *FieldsHeader, bit uint64) bool {
+	bits := bit | bit<<compactFields
+	return l.sealed != 0 && b.word.Load()&bits == bits
+}
+
+// without returns a new block holding the published fields of b but those of clear, given or loaded
+// as in b: a field is read only once published, never written again then. An empty block for a nil
+// one.
 func (l *Level) without(b *FieldsHeader, clear uint64) *FieldsHeader {
 	next := l.newBlock()
 	if b == nil {
 		return next
 	}
-	mask := l.published(b) &^ clear
+	word := b.word.Load() &^ clear
+	mask := word
+	if l.wide {
+		next.wide().claimed.Store(mask)
+	} else {
+		mask &= 1<<compactFields - 1
+		word &= mask | mask<<compactFields
+	}
 	for m := mask; m != 0; m &= m - 1 {
 		l.fields[bits.TrailingZeros64(m)].copy(next, b)
 	}
-	l.init(next, mask)
+	next.init(word)
 	return next
 }
 
@@ -449,7 +481,7 @@ func (d *ValueField[T]) Load(o HybridRoot, r *BlockRef) T {
 	}
 	if d.level.claim(b, d.bit) {
 		*at[T](b, d.offset) = value
-		b.publish(d.bit)
+		d.level.publishLoaded(b, d.bit)
 	} else if published && isProxy(old) {
 		d.swap(r, old, value)
 	}
@@ -517,12 +549,19 @@ func (d *ValueField[T]) setOf(o HybridRoot, r *BlockRef, value any) bool {
 	return true
 }
 
-func (d *ValueField[T]) replaceOf(r *BlockRef, value any) {
+// publishable returns value as the field publishes it, false if it does not: a value of another
+// type, a proxy.
+func (d *ValueField[T]) publishable(value any) (T, bool) {
 	typed, ok := value.(T)
 	if ok && d.flags&Reference != 0 {
 		object, _ := value.(EObject)
 		ok = object != nil && !object.EIsProxy()
 	}
+	return typed, ok
+}
+
+func (d *ValueField[T]) replaceOf(r *BlockRef, value any) {
+	typed, ok := d.publishable(value)
 	if !ok {
 		r.replace(d.level, d.bit, nil)
 		return
@@ -531,14 +570,33 @@ func (d *ValueField[T]) replaceOf(r *BlockRef, value any) {
 	// fails to claim it, and returns its value without publishing it
 	if b := r.p.Load(); b != nil && d.level.claim(b, d.bit) {
 		*at[T](b, d.offset) = typed
-		b.publish(d.bit)
+		d.level.publishLoaded(b, d.bit)
 		return
 	}
 	r.replace(d.level, d.bit, func(b *FieldsHeader) {
 		*at[T](b, d.offset) = typed
-		d.level.init(b, d.level.published(b)|d.bit)
+		d.level.mark(b, d.bit, false)
 	})
 }
+
+func (d *ValueField[T]) giveOf(r *BlockRef, value any) bool {
+	typed, ok := d.publishable(value)
+	if !ok || d.level.sealed == 0 {
+		return false
+	}
+	if b := r.block(d.level); d.level.claim(b, d.bit) {
+		*at[T](b, d.offset) = typed
+		b.publish(d.bit)
+		return true
+	}
+	r.replace(d.level, d.bit, func(b *FieldsHeader) {
+		*at[T](b, d.offset) = typed
+		d.level.mark(b, d.bit, true)
+	})
+	return true
+}
+
+func (d *ValueField[T]) read(b *FieldsHeader) any { return *at[T](b, d.offset) }
 
 // ListField is the typed field of a many-valued feature: its list, kept by the changes of the
 // values, as it reads the current revision of the object.
@@ -596,6 +654,10 @@ func (d *ListField) valueOf(o HybridRoot, r *BlockRef) any { return d.Get(o, r) 
 func (d *ListField) setOf(HybridRoot, *BlockRef, any) bool { return false }
 
 func (d *ListField) replaceOf(*BlockRef, any) {}
+
+func (d *ListField) giveOf(*BlockRef, any) bool { return false }
+
+func (d *ListField) read(b *FieldsHeader) any { return *at[EList](b, d.offset) }
 
 // Layout is the typed fields of a hybrid class: its levels, its own and those of the classes it
 // extends, and its fields by feature ID.
@@ -711,10 +773,15 @@ func (l *Layout) ESetFromID(o HybridRoot, featureID int, value any) {
 }
 
 // EIsSetFromID reports whether the feature featureID of o is set: the list of a typed field when
-// it is not empty, without asking the store, else what soft.go answers.
+// it is not empty, without asking the store, a value given to its field, else what soft.go answers.
 func (l *Layout) EIsSetFromID(o HybridRoot, featureID int) bool {
-	if f := l.field(featureID); f != nil && f.flags&list != 0 {
-		return !f.field.(*ListField).Get(o, f.level.refOf(o)).Empty()
+	if f, r := l.fieldOf(o, featureID); f != nil {
+		if f.flags&list != 0 {
+			return !f.field.(*ListField).Get(o, r).Empty()
+		}
+		if b := r.p.Load(); b != nil && f.level.given(b, f.bit) {
+			return true
+		}
 	}
 	return o.EBaseIsSetFromID(featureID)
 }
@@ -734,6 +801,36 @@ func (l *Layout) Replace(o HybridRoot, featureID int, value any) {
 	if f, r := l.fieldOf(o, featureID); f != nil {
 		f.field.replaceOf(r, value)
 	}
+}
+
+// Give gives the feature featureID of o value, which its typed field holds alone from then on: a root
+// whose object has no store needs no other place for it. It returns false, and does nothing, when no
+// field holds value alone: nil, an unresolved proxy, a value of another type than the field, or a
+// field of a class of 32 fields or more. The root keeps such a value itself, then calls Replace.
+//
+// What drops the fields (ClearAll, ClearFeatures) drops the values given.
+func (l *Layout) Give(o HybridRoot, featureID int, value any) bool {
+	f, r := l.fieldOf(o, featureID)
+	return f != nil && f.field.giveOf(r, value)
+}
+
+// Given returns the value given to the feature featureID of o (Give), or its list once a getter made
+// it, nil for none: it loads nothing. isList tells a many-valued feature whose list, made or not, its
+// typed field holds alone, as a value given.
+func (l *Layout) Given(o HybridRoot, featureID int) (value any, isList bool) {
+	f, r := l.fieldOf(o, featureID)
+	if f == nil {
+		return nil, false
+	}
+	b := r.p.Load()
+	if b == nil || !f.level.given(b, f.bit) {
+		return nil, f.flags&list != 0 && f.level.sealed != 0
+	}
+	isList = f.flags&list != 0
+	if f.typ != nil {
+		return f.boxed(b), isList
+	}
+	return f.field.read(b), isList
 }
 
 // ClearAll drops the typed fields of o.

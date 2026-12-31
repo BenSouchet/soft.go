@@ -76,10 +76,18 @@ func testHeaderBits(t *testing.T, l *Level, last uint64) {
 	assert.Equal(t, 1|last, l.published(b), "the published bits only")
 
 	other := l.newBlock()
-	l.init(other, 1|last)
+	l.mark(other, 1, true)
+	l.mark(other, last, false)
 	assert.Equal(t, 1|last, l.published(other))
 	assert.True(t, other.has(last))
-	assert.False(t, l.claim(other, last), "init claims")
+	assert.False(t, l.claim(other, 1), "given")
+	assert.False(t, l.claim(other, last), "loaded")
+
+	loaded := l.newBlock()
+	require.True(t, l.claim(loaded, last))
+	l.publishLoaded(loaded, last)
+	assert.Equal(t, last, l.published(loaded))
+	assert.False(t, l.claim(loaded, last), "published")
 	assert.True(t, l.claim(other, 2), "init claims only its mask")
 }
 
@@ -242,6 +250,157 @@ func TestValueField_LoadKeepsTheValueSetMeanwhile(t *testing.T) {
 	}
 	assert.Same(t, resolved, hybridTestRefField.Get(root, o.fields.Ref()))
 	assert.Same(t, set, field(), "the object set meanwhile is kept")
+}
+
+// A field tells the value given to its feature from the one loaded, and keeps telling it when
+// another field is replaced.
+func TestLayout_Given(t *testing.T) {
+	root := &stubHybridRoot{hybridTestObject: newHybridTestObject(nil)}
+	l, r := hybridTestLayout, root.fields.Ref()
+	root.loadFeature = func(id int) any { return []any{"default", 1}[id] }
+	made := NewEmptyBasicEList()
+	root.loadList = func(int) EList { return made }
+	given := func(id int, expected any) {
+		t.Helper()
+		value, isList := l.Given(root, id)
+		assert.Equal(t, id == hybridTestItems, isList)
+		assert.Equal(t, expected, value)
+	}
+	given(99, nil)
+
+	given(hybridTestName, nil)
+	given(hybridTestItems, nil)
+	assert.Equal(t, "default", hybridTestNameField.Get(root, r))
+	given(hybridTestName, nil)
+	require.True(t, l.Give(root, hybridTestCount, 5))
+	given(hybridTestCount, 5)
+	require.True(t, l.Give(root, hybridTestCount, 6))
+	given(hybridTestCount, 6)
+	given(hybridTestName, nil)
+	assert.Equal(t, "default", root.fields.Published(1<<hybridTestName).name, "still published, as loaded")
+	require.True(t, l.Give(root, hybridTestName, "default"))
+	given(hybridTestName, "default")
+	assert.True(t, l.EIsSetFromID(root, hybridTestName))
+	assert.Equal(t, 6, hybridTestCountField.Get(root, r))
+	assert.Same(t, made, hybridTestItemsField.Get(root, r))
+	given(hybridTestItems, made)
+
+	// what the field cannot hold is left to the root, which calls Replace
+	proxy := newHybridTestObject(nil)
+	proxy.ESetProxyURI(NewURI("file:///a#1"))
+	assert.False(t, l.Give(root, hybridTestRef, proxy))
+	assert.False(t, l.Give(root, hybridTestCount, "a"))
+	assert.False(t, l.Give(root, hybridTestItems, made))
+	assert.False(t, l.Give(root, hybridTestCount, nil))
+	given(hybridTestCount, 6)
+	l.Replace(root, hybridTestCount, nil)
+	given(hybridTestCount, nil)
+	l.Replace(root, hybridTestCount, 7)
+	given(hybridTestCount, nil)
+	assert.Equal(t, 7, hybridTestCountField.Get(root, r))
+	given(hybridTestName, "default")
+	given(hybridTestItems, made)
+}
+
+// A class of 32 fields or more is given no value: its blocks are not sealed.
+func TestLayout_GiveWithoutSeal(t *testing.T) {
+	for name, level := range map[string]*Level{
+		"compact": newTestLevel[compactTestFields](32, unsafe.Offsetof(compactTestFields{}.v)),
+		"wide":    newTestLevel[wideTestFields](33, unsafe.Offsetof(wideTestFields{}.v)),
+	} {
+		var r BlockRef
+		f := level.fields[31]
+		assert.False(t, f.giveOf(&r, 1), name)
+		f.replaceOf(&r, 1)
+		f.replaceOf(&r, 2)
+		assert.False(t, level.given(r.p.Load(), 1<<31), name)
+		assert.Equal(t, 2, f.valueOf(nil, &r), name)
+	}
+}
+
+// The field of a feature unset before it was ever read is published by its first read.
+func TestLayout_UnsetFieldIsPublishedAgain(t *testing.T) {
+	var loads atomic.Int32
+	root := &stubHybridRoot{hybridTestObject: newHybridTestObject(nil)}
+	root.loadFeature = func(int) any { loads.Add(1); return 0 }
+	require.True(t, hybridTestLayout.Give(root, hybridTestName, "a"))
+	hybridTestLayout.Replace(root, hybridTestCount, nil)
+	hybridTestCountField.Get(root, root.fields.Ref())
+	hybridTestCountField.Get(root, root.fields.Ref())
+	assert.Equal(t, int32(1), loads.Load())
+}
+
+// A value given while a list of the object is made does not wait for it: the store of the list may
+// wait for the lock the writer holds.
+func TestLayout_GiveWhileAListIsMade(t *testing.T) {
+	making, release := make(chan struct{}), make(chan struct{})
+	made := NewEmptyBasicEList()
+	root := &stubHybridRoot{hybridTestObject: newHybridTestObject(nil), loadList: func(int) EList {
+		if making != nil {
+			close(making)
+			<-release
+			making = nil
+		}
+		return made
+	}}
+	require.True(t, hybridTestLayout.Give(root, hybridTestName, "a"))
+	read := make(chan struct{})
+	started := making
+	go func() {
+		defer close(read)
+		assert.Same(t, made, hybridTestItemsField.Get(root, root.fields.Ref()))
+	}()
+	<-started
+	given := make(chan struct{})
+	go func() {
+		defer close(given)
+		hybridTestLayout.Give(root, hybridTestName, "b")
+	}()
+	done(t, given, "the writer waits for the list being made")
+	close(release)
+	done(t, read, "the list is not made")
+	assert.Equal(t, "b", hybridTestNameField.Get(root, root.fields.Ref()))
+	assert.Same(t, made, root.fields.Published(1<<hybridTestItems).items)
+}
+
+// Values given, unset and lists read by several goroutines at once: none is lost.
+func TestLayout_ConcurrentGives(t *testing.T) {
+	l := hybridTestLayout
+	for range 200 {
+		root := &stubHybridRoot{hybridTestObject: newHybridTestObject(nil), loadList: func(int) EList { return NewEmptyBasicEList() },
+			loadFeature: func(id int) any { return []any{"", 0, nil, nil}[id] }}
+		r := root.fields.Ref()
+		target := newHybridTestObject(nil)
+		var lists [3]EList
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			for i := range 20 {
+				l.Give(root, hybridTestCount, i)
+				value, _ := l.Given(root, hybridTestCount)
+				assert.Equal(t, i, value)
+			}
+		})
+		wg.Go(func() {
+			for range 20 {
+				l.Give(root, hybridTestName, "a")
+				l.Replace(root, hybridTestName, nil)
+				value, _ := l.Given(root, hybridTestName)
+				assert.Nil(t, value)
+				hybridTestNameField.Get(root, r)
+			}
+		})
+		wg.Go(func() { l.Give(root, hybridTestRef, target) })
+		for i := range lists {
+			wg.Go(func() { lists[i] = hybridTestItemsField.Get(root, r) })
+		}
+		wg.Wait()
+		assert.Equal(t, 19, hybridTestCountField.Get(root, r))
+		assert.Empty(t, hybridTestNameField.Get(root, r))
+		assert.Same(t, target, hybridTestRefField.Get(root, r))
+		for _, list := range lists {
+			assert.Same(t, hybridTestItemsField.Get(root, r), list)
+		}
+	}
 }
 
 // boxedSink keeps the values read by TestValueField_ReflectiveReadAllocatesNothing.
